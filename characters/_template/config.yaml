@@ -6,7 +6,9 @@ gptsovits_dir: /path/to/GPT-SoVITS
 fish_helper: /path/to/fish_audio.py
 # Training machine: "local" or an SSH host alias you control
 train_host: local
-train_remote_dir: ~/voice-clone-train
+train_user: YourWindowsUser
+train_remote_dir: C:/Users/YOU/voice-clone-train
+train_ssh_options: 
 train:
   base_model: v2ProPlus
   s2_epochs: 6

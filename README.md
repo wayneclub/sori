@@ -45,7 +45,7 @@ python3 pipeline/02_import_audio.py --character mycharacter \
 
 python3 pipeline/03_preprocess.py --character mycharacter
 python3 pipeline/04_train.py --character mycharacter --dry-run
-python3 pipeline/04_train.py --character mycharacter --execute
+python3 tools/remote_train.py --character mycharacter --execute  # PC GPU
 python3 pipeline/05_sweep.py --character mycharacter
 python3 pipeline/06_audition.py --character mycharacter
 python3 pipeline/07_generate.py --character mycharacter \
@@ -63,9 +63,16 @@ python3 pipeline/07_generate.py --character mycharacter \
 | 05 | `05_sweep.py` | Parameter grid + metrics + Pareto front |
 | 06 | `06_audition.py` | Fixed sentences, MP3s + metrics table |
 | 07 | `07_generate.py` | Daily local generation, character registry |
+| 08 | `08_score.py` | Score WAVs vs originals -> JSON (run where WAVs are) |
 
-Docs: [INSTALL](docs/INSTALL.md) · [METRICS](docs/METRICS.md) ·
-[LESSONS](docs/LESSONS.md)
+PC training code lives in `train/` (`pc_runner.py` stages:
+prepare/preprocess/s2/s1/audition, `pc_audition.py`), environment
+setup in `setup/` (`setup_pc.py`, `download_pretrained.py`), and
+workstation tools in `tools/` (`remote_train.py` one-command
+sync/train/pull, `backup.py` checksum backups, `benchmark_cpu.py`).
+
+Docs: [INSTALL](docs/INSTALL.md) · [PC-TRAINING](docs/PC-TRAINING.md) ·
+[METRICS](docs/METRICS.md) · [LESSONS](docs/LESSONS.md)
 
 ## Dataset guidance
 

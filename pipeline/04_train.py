@@ -13,7 +13,6 @@ the GPU before training; a silent CPU fallback turns minutes to hours.
 """
 import argparse
 import json
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -55,23 +54,26 @@ def main():
     if not train_list.is_file():
         raise SystemExit(f"missing {train_list}; run 03_preprocess first")
 
-    # The remote/local runner is a small script shipped with your
-    # GPT-SoVITS install (see docs/INSTALL.md). It reads the plan JSON
-    # from stdin, runs preprocess -> s2 -> s1, and prints stage times.
-    runner = cfg.get("train_runner", "train_runner.py")
-    payload = json.dumps({**p, "character": args.character})
+    root = Path(__file__).resolve().parent.parent
     if p["host"] == "local":
-        cmd = [sys.executable, runner]
-        r = subprocess.run(cmd, input=payload, text=True)
+        # Local GPU: run the PC runner directly with a generated config.
+        pc_cfg = {"base_dir": str(base), "exp_name": args.character,
+                  "data_dir": "data-trim", "data_zip": "",
+                  "train_list": "train-trim.list",
+                  "s2_epochs": p["s2_epochs"], "s1_epochs": p["s1_epochs"],
+                  "batch_size": p["batch_size"]}
+        cfg_path = base / "pc_config.json"
+        cfg_path.write_text(json.dumps(pc_cfg, indent=2), encoding="utf-8")
+        cmd = [sys.executable, str(root / "train" / "pc_runner.py"),
+               "--config", str(cfg_path)]
     else:
-        remote = (f"cd {shlex.quote(p['remote_dir'])} && "
-                  f"python3 {shlex.quote(runner)}")
-        r = subprocess.run(["ssh", p["host"], remote],
-                           input=payload, text=True)
+        # Remote GPU PC: sync code+data, train, pull weights back.
+        cmd = [sys.executable, str(root / "tools" / "remote_train.py"),
+               "--character", args.character, "--execute"]
+    r = subprocess.run(cmd)
     if r.returncode != 0:
-        raise SystemExit(f"training runner failed ({r.returncode})")
-    print("training done; copy weights into characters/"
-          f"{args.character}/weights/ and back up with checksums")
+        raise SystemExit(f"training failed ({r.returncode})")
+    print("training done; back up weights with tools/backup.py")
     return 0
 
 

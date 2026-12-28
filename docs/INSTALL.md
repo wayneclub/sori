@@ -8,6 +8,8 @@ pip install -r requirements.txt
 ```
 
 ## Training machine (Windows + NVIDIA GPU, known working)
+Automated: `python setup/setup_pc.py --base <workdir> --execute`
+(dry-run by default). Manual equivalent:
 - Python 3.11, Git, ffmpeg.
 - Clone GPT-SoVITS (official repo), create venv, install its
   requirements with CUDA torch: `torch==2.7.1+cu126`,
