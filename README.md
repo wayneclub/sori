@@ -83,3 +83,7 @@ Docs: [INSTALL](docs/INSTALL.md) · [PC-TRAINING](docs/PC-TRAINING.md) ·
 - Keep a clean 5-10 s reference clip separate from training lines.
 - Transcript must match audio exactly. Verify every clip (32 kHz mono
   s16le, non-silent) and back up with checksums before training.
+
+## License
+
+MIT. See [LICENSE](LICENSE). The license covers this code only; it grants no rights to any voice, recording, or trained weights, which stay with their owners and are never included in this repository.
