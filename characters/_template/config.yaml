@@ -1,0 +1,33 @@
+# Copy this folder to characters/<name>/ and edit. The copy stays local:
+# data/, weights/, audition/ are gitignored. No secrets in this file:
+# API keys and voice reference IDs come from environment at runtime.
+name: mycharacter
+gptsovits_dir: /path/to/GPT-SoVITS
+fish_helper: /path/to/fish_audio.py
+# Training machine: "local" or an SSH host alias you control
+train_host: local
+train_remote_dir: ~/voice-clone-train
+train:
+  base_model: v2ProPlus
+  s2_epochs: 6
+  s1_epochs: 15
+  batch_size: 2
+generate:
+  s1_weights: weights/character-e5.ckpt
+  s2_weights: weights/character_e6.pth
+  ref_ko: data/ref-ko.wav
+  ref_ko_text: "reference sentence spoken in ref-ko.wav"
+  ref_zh: data/ref-zh.wav
+  ref_zh_text: "reference sentence spoken in ref-zh.wav"
+  temperature: 0.8
+  top_k: 15
+  seed: 123
+audition:
+  ko_text: "fixed Korean audition sentence"
+  zh_text: "fixed Chinese audition sentence"
+  ko_original: audition/ko-original.wav
+  zh_original: audition/zh-original.wav
+  ref_ko: data/ref-ko.wav
+  ref_ko_text: "reference sentence spoken in ref-ko.wav"
+  ref_zh: data/ref-zh.wav
+  ref_zh_text: "reference sentence spoken in ref-zh.wav"

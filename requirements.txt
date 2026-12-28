@@ -1,0 +1,10 @@
+# Pipeline utilities (capture/preprocess/metrics). GPT-SoVITS itself is
+# installed separately per docs/INSTALL.md with its own pinned env.
+numpy>=1.26
+scipy>=1.11
+soundfile>=0.12
+librosa>=0.10
+matplotlib>=3.8
+# Training env (known working, install CUDA or CPU build to match machine):
+# torch==2.7.1  (cu126 on Windows GPU, cpu on Linux)
+# transformers==4.57.6

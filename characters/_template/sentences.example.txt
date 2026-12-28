@@ -1,0 +1,6 @@
+# Format: lang|tag|sentence   (4-6 s sentences, internal clause pause,
+# varied wording, no near-duplicates; tag moods separately)
+ko|calm|오늘은 날씨가 좋아서 산책하기 딱 좋은 날이에요, 같이 걸을까요?
+ko|question|혹시 내일 시간 괜찮으세요, 같이 밥 먹으러 가요?
+zh|caring|今天辛苦了，先坐下來休息一下，我陪你聊聊天。
+zh|goodnight|晚安，早點休息，明天我再陪你說話。

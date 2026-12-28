@@ -1,0 +1,32 @@
+# Voice data and weights are private: publishing them publishes the voice.
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.pth
+*.ckpt
+*.pt
+*.onnx
+*.bin
+# Secrets
+.env
+.env.*
+*.key
+*.pem
+credentials*
+*secret*
+# Per-character working data (template stays tracked)
+characters/*/data/
+characters/*/data-trim/
+characters/*/weights/
+characters/*/audition/
+characters/*/backup/
+data/
+weights/
+audition/
+backup/
+__pycache__/
+*.pyc
+.venv/
+venv/
