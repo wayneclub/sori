@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 — 2026-12-28
+
+- Removed deprecated wrappers: `pipeline/`, `tools/`, `setup/`,
+  `train/` are gone; the `sori` CLI is the only entry point.
+  Migration: numbered script -> subcommand of the same name
+  (01_capture_fish -> capture, 02_import_audio -> import,
+  03_preprocess -> preprocess, 04_train/remote_train -> train,
+  05_sweep -> sweep, 06_audition -> audition, 07_generate -> generate,
+  08_score -> score, backup -> backup, benchmark_cpu -> benchmark,
+  setup_pc/download_pretrained -> setup-pc).
+- Resident generation: `sori serve` keeps the model loaded behind a
+  localhost JSON-lines socket with idle timeout (default 900 s);
+  `sori generate --resident` auto-starts it, saving the 17-19 s CPU
+  reload on every line after the first. Character switch reloads
+  only when weights differ. `sori benchmark --resident` measures it.
+- Fish Audio capture adapter is a first-class, documented dataset
+  source (docs/CAPTURE.md): free/paid model choice, env-only
+  reference ID, helper-held API key, resume, HTTP-stop handling.
+  Mocked adapter tests added; no network in tests.
+- Import extras are real: `pip install 'sori[import]'` provides
+  yt-dlp (user-supplied URLs), Demucs vocal isolation
+  (`--separate`) and faster-whisper transcription
+  (`--transcribe whisper`); missing extras fail with install hints.
+  Custom command templates remain.
+- `sori doctor` checks CUDA GPU/torch build, nvidia-smi, import
+  extras, pretrained model dirs and generation weights, with fix
+  hints. `sori status` shows best-metrics summary per character
+  from reports/.
+
 ## 0.2.0 — 2026-12-28
 
 Architecture refactor; behavior and proven defaults unchanged.

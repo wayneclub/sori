@@ -32,6 +32,8 @@ export FISH_REFERENCE_ID=...   # runtime only, never committed
 sori capture    --character mycharacter        # Fish TTS dataset
 # and/or import recordings you supply (real speech = naturalness):
 sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko
+                # extras: pip install 'sori[import]' for yt-dlp URLs,
+                # --separate (Demucs) and --transcribe whisper
 sori preprocess --character mycharacter        # silence-trim derived set
 sori train      --character mycharacter        # dry-run plan
 sori train      --character mycharacter --execute   # local or SSH GPU PC
@@ -42,6 +44,8 @@ sori audition   --character mycharacter --label A \
 # listen. Your ear decides; metrics only guide.
 sori approve    --character mycharacter
 sori generate   --language ko --text "..." --output out.wav
+sori generate   --resident --language ko --text "..." --output out.wav
+                # model stays loaded (server auto-starts, idle-exits)
 sori status
 ```
 
@@ -52,7 +56,10 @@ sori status
   package + dataset zip, trains, pulls weights back.
 - **Daily generation** runs locally on CPU where the assistant lives.
   Measured: model load ~17-19 s, warm short line ~20 s, peak ~5 GB RAM
-  on a small shared-CPU VM. Not realtime; a resident model saves reload.
+  on a small shared-CPU VM. Not realtime. `sori generate --resident`
+  (or `sori serve`) keeps the model loaded between requests and exits
+  after an idle timeout, saving the reload on every line after the
+  first; switching character reloads only when weights differ.
 - **Characters are separate**: one folder per character (config, data,
   references, weights, reports, state), registered in
   `characters/registry.json`; `approve` sets the active character.
@@ -60,12 +67,12 @@ sori status
 
 Details: [ARCHITECTURE](docs/ARCHITECTURE.md) ·
 [INSTALL](docs/INSTALL.md) · [PC-TRAINING](docs/PC-TRAINING.md) ·
-[METRICS](docs/METRICS.md) · [LESSONS](docs/LESSONS.md) ·
+[CAPTURE](docs/CAPTURE.md) · [METRICS](docs/METRICS.md) · [LESSONS](docs/LESSONS.md) ·
 [CHANGELOG](CHANGELOG.md)
 
-Old numbered scripts (`pipeline/01_*.py`, `tools/`, `setup/`, `train/`)
-remain as deprecated thin wrappers forwarding to the CLI; all logic
-lives in the `sori/` package.
+All logic lives in the `sori/` package behind one CLI. (The numbered
+scripts from 0.1 and their 0.2 wrappers were removed in 0.3; use the
+subcommands above.)
 
 ## Privacy rules (non-negotiable)
 

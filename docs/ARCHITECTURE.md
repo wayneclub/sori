@@ -5,7 +5,7 @@
 ```
                     sori CLI  (python -m sori / `sori`)
   init-character capture import preprocess train sweep audition
-  approve generate score backup benchmark setup-pc doctor status
+  approve generate serve score backup benchmark setup-pc doctor status
                               |
         +---------------------+----------------------+
         |                     |                      |
@@ -27,8 +27,14 @@ preprocess     dispatch   audition/    backup       clause rules
                           <--- weights + stage status JSON ---
 ```
 
-Deprecated wrappers (`pipeline/NN_*.py`, `tools/`, `setup/`, `train/`)
-forward to the CLI/package and contain no logic.
+Dataset sources are first-class adapters: Fish Audio capture
+(`dataset.py`, see CAPTURE.md) and supplied-recording import
+(yt-dlp/Demucs/faster-whisper behind the `import` extra).
+Resident generation (`resident.py`): `sori serve` holds one loaded
+model behind a localhost JSON-lines socket with idle timeout;
+`generate --resident` auto-starts it and reloads only on weight
+change. The 0.1 numbered scripts and 0.2 wrappers were removed in
+0.3 — the CLI is the only entry point.
 
 ## Stage flow (state machine)
 

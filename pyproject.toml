@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sori"
-version = "0.2.0"
+version = "0.3.0"
 description = "Automated local voice-clone training: capture, preprocess, fine-tune GPT-SoVITS, sweep with objective metrics, generate locally."
 readme = "README.md"
 license = { text = "MIT" }
@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.26", "scipy>=1.11"]
 
 [project.optional-dependencies]
 metrics = ["soundfile>=0.12", "librosa>=0.10", "matplotlib>=3.8"]
+import = ["yt-dlp>=2024.0", "faster-whisper>=1.0", "demucs>=4.0"]
 
 [project.scripts]
 sori = "sori.cli:main"

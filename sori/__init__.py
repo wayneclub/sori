@@ -5,4 +5,4 @@ One package, one CLI (`sori` / `python -m sori`), one config schema
 per character. Share the method and code; never share the voice itself.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

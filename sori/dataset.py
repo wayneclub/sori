@@ -158,20 +158,68 @@ def silence_segments(wav, min_s=3.0, max_s=8.0):
     return [(a, b) for a, b in segs if b - a >= min_s]
 
 
+def _require_extra(module, extra="import"):
+    import importlib.util
+    if importlib.util.find_spec(module) is None:
+        raise SoriError(
+            f"optional dependency {module} missing; install with "
+            f"`pip install 'sori[{extra}]'` (or pass a custom command)")
+
+
+def _download_url(source, work):
+    _require_extra("yt_dlp")
+    _run([sys.executable, "-m", "yt_dlp", "-x", "--audio-format", "wav",
+          "-o", str(work / "source.%(ext)s"), source])
+    got = sorted(work.glob("source.*"))
+    if not got:
+        raise SoriError("yt-dlp produced no file")
+    return got[0]
+
+
+def _separate_vocals(mono, work):
+    """Demucs vocal isolation (optional extra). Returns vocals wav."""
+    _require_extra("demucs")
+    out_dir = work / "demucs"
+    _run([sys.executable, "-m", "demucs", "--two-stems=vocals",
+          "-o", str(out_dir), str(mono)])
+    got = sorted(out_dir.rglob("vocals.wav"))
+    if not got:
+        raise SoriError("demucs produced no vocals.wav")
+    vocals = work / "vocals.wav"
+    if not convert_wav32k(got[0], vocals):
+        raise SoriError("ffmpeg could not convert separated vocals")
+    return vocals
+
+
+class _WhisperTranscriber:
+    """faster-whisper transcription (optional extra), model loaded once."""
+
+    def __init__(self, model="small"):
+        _require_extra("faster_whisper")
+        from faster_whisper import WhisperModel
+        self.model = WhisperModel(model, device="auto",
+                                  compute_type="auto")
+
+    def __call__(self, wav, language):
+        lang = {"zh": "zh", "ko": "ko"}.get(language)
+        segments, _ = self.model.transcribe(str(wav), language=lang)
+        return "".join(s.text for s in segments).strip()
+
+
 def import_audio(cfg, layout, source, language, start_index=1001,
-                 vocal_isolation_cmd=None, transcribe_cmd=None):
+                 vocal_isolation_cmd=None, transcribe_cmd=None,
+                 separate=False, transcribe=None, whisper_model="small"):
     """Import recordings the user supplies (file or URL). Never searches
-    for voice sources; only voices the user has the right to use."""
+    for voice sources; only voices the user has the right to use.
+
+    separate=True: Demucs vocal isolation. transcribe='whisper':
+    faster-whisper transcripts. Both need `pip install 'sori[import]'`;
+    custom *_cmd templates remain as an escape hatch."""
     work = layout.import_work
     work.mkdir(parents=True, exist_ok=True)
     layout.raw_wav.mkdir(parents=True, exist_ok=True)
     if re.match(r"https?://", source):
-        _run(["yt-dlp", "-x", "--audio-format", "wav", "-o",
-              str(work / "source.%(ext)s"), source])
-        got = sorted(work.glob("source.*"))
-        if not got:
-            raise SoriError("yt-dlp produced no file")
-        media = got[0]
+        media = _download_url(source, work)
     else:
         media = Path(source).expanduser()
         if not media.is_file():
@@ -179,10 +227,14 @@ def import_audio(cfg, layout, source, language, start_index=1001,
     mono = work / "mono32k.wav"
     if not convert_wav32k(media, mono):
         raise SoriError(f"ffmpeg could not extract audio from {media}")
-    if vocal_isolation_cmd:
+    if separate:
+        mono = _separate_vocals(mono, work)
+    elif vocal_isolation_cmd:
         vocals = work / "vocals.wav"
         _run(vocal_isolation_cmd.format(input=mono, output=vocals).split())
         mono = vocals
+    transcriber = (_WhisperTranscriber(whisper_model)
+                   if transcribe == "whisper" else None)
     segs = silence_segments(mono)
     print(f"{len(segs)} candidate segments")
     rows, todo = [], []
@@ -195,7 +247,9 @@ def import_audio(cfg, layout, source, language, start_index=1001,
             out.unlink(missing_ok=True)
             continue
         text = ""
-        if transcribe_cmd:
+        if transcriber is not None:
+            text = transcriber(out, language)
+        elif transcribe_cmd:
             r = subprocess.run(transcribe_cmd.format(input=out).split(),
                                capture_output=True, text=True)
             text = r.stdout.strip()

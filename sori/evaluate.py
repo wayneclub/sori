@@ -154,12 +154,8 @@ def score_dir(directory, manifest_path=None, sv_ckpt=None,
     return [Path(out)]
 
 
-def generate(cfg, layout, text, language, output, device=None):
+def _save_output(output, sr, y):
     from .tts import save_wav
-    g = cfg["generation"]
-    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"],
-                device or g["device"])
-    sr, y = _render(cfg, layout, tts, text, language)
     save_wav(output, sr, y)
     if str(output).endswith(".mp3"):
         tmp = str(output) + ".tmp.mp3"
@@ -167,22 +163,50 @@ def generate(cfg, layout, text, language, output, device=None):
                         "-codec:a", "libmp3lame", "-q:a", "2", tmp],
                        check=True)
         Path(tmp).replace(output)
+
+
+def generate(cfg, layout, text, language, output, device=None):
+    g = cfg["generation"]
+    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"],
+                device or g["device"])
+    sr, y = _render(cfg, layout, tts, text, language)
+    _save_output(output, sr, y)
     print(f"wrote {output} {len(y) / sr:.2f}s")
     return [Path(output)]
 
 
-def benchmark(cfg, layout, threads=4, out_dir="benchmark-out"):
-    """CPU generation benchmark: load time, RTF, peak RSS."""
+def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
+              resident=False):
+    """CPU generation benchmark: load time, RTF, peak RSS.
+
+    With resident=True, renders each sentence twice through one
+    ResidentEngine to show the reload cost saved on the second call."""
     import resource
     import time
 
     import torch
     from .tts import save_wav
     torch.set_num_threads(threads)
+    rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+    if resident:
+        from .resident import ResidentEngine
+        engine = ResidentEngine()
+        for lang in cfg["languages"]:
+            text = cfg["audition"]["sentences"].get(lang, "")
+            if not text:
+                continue
+            for i in (1, 2):
+                sr, y, stats = engine.generate(cfg, layout, text, lang,
+                                               device="cpu")
+                out = Path(out_dir) / f"benchmark-{lang}-resident{i}.wav"
+                save_wav(out, sr, y)
+                print(f"{lang} call{i}: load {stats['load_s']:.1f}s "
+                      f"gen {stats['gen_s']:.1f}s audio {len(y)/sr:.2f}s "
+                      f"peak_rss {rss():.1f}GB -> {out}")
+        return []
     g = cfg["generation"]
     t0 = time.time()
     tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"], "cpu")
-    rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
     print(f"load {time.time() - t0:.1f}s peak_rss {rss():.1f}GB")
     for lang in cfg["languages"]:
         text = cfg["audition"]["sentences"].get(lang, "")

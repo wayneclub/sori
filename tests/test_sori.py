@@ -176,6 +176,160 @@ def test_cli_status_and_doctor_smoke():
     assert main(["doctor"]) in (0, 1)
 
 
+
+def test_cli_parsing_03_commands():
+    parser = build_parser()
+    cases = [
+        ["serve"], ["serve", "--port", "9999", "--idle-timeout", "60"],
+        ["generate", "--text", "hi", "--resident"],
+        ["import", "--character", "demo", "--input", "x.mp4",
+         "--language", "ko", "--separate", "--transcribe", "whisper"],
+        ["benchmark", "--character", "demo", "--resident"],
+    ]
+    for argv in cases:
+        assert callable(parser.parse_args(argv).fn), argv
+
+
+def _demo_cfg_layout(td):
+    base = Path(td) / "demo"
+    base.mkdir(parents=True)
+    (base / "character.yaml").write_text(template_yaml("demo"),
+                                         encoding="utf-8")
+    cfg, layout = load_character("demo", root=base)
+    layout.ensure()
+    return cfg, layout
+
+
+def test_fish_capture_adapter_mocked():
+    """Fish adapter stays first-class: mocked helper, no network."""
+    import os
+    from sori import dataset
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        helper = Path(td) / "fake_fish.py"
+        helper.write_text(
+            "import sys, numpy as np\n"
+            "from scipy.io import wavfile\n"
+            "out = sys.argv[sys.argv.index('--output') + 1]\n"
+            "sr = 32000\n"
+            "y = (np.sin(2*np.pi*220*np.arange(sr*3)/sr)*12000)"
+            ".astype(np.int16)\n"
+            "wavfile.write(out, sr, y)\n"
+            "print('ok clip_402.wav')\n", encoding="utf-8")
+        sentences = Path(td) / "sentences.txt"
+        sentences.write_text("ko|calm|hello world this is a test.\n"
+                             "zh|calm|test chinese sentence here.\n",
+                             encoding="utf-8")
+        os.environ["FISH_REFERENCE_ID"] = "test-only"
+        os.environ["FISH_HELPER"] = str(helper)
+        try:
+            out = dataset.capture(cfg, layout, sentences,
+                                  model="s3-pro-free")
+            assert out == [layout.raw_list]
+            rows = layout.raw_list.read_text(encoding="utf-8").splitlines()
+            assert len(rows) == 2
+            # resume: valid clips skipped, still listed
+            dataset.capture(cfg, layout, sentences, model="s3-pro")
+            # API stop: explicit HTTP status + non-zero exit
+            helper.write_text(
+                "import sys; print('HTTP 402 insufficient credit');"
+                " sys.exit(1)\n", encoding="utf-8")
+            for wav in layout.raw_wav.glob("*.wav"):
+                wav.unlink()
+            try:
+                dataset.capture(cfg, layout, sentences)
+                raise AssertionError("should stop on HTTP 402")
+            except SoriError as e:
+                assert "402" in str(e)
+        finally:
+            os.environ.pop("FISH_REFERENCE_ID", None)
+            os.environ.pop("FISH_HELPER", None)
+
+
+def test_resident_engine_reuses_model():
+    from sori.resident import ResidentEngine
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        loads = []
+        engine = ResidentEngine(
+            loader=lambda c, l, d: loads.append(d) or object(),
+            renderer=lambda c, l, t, text, lang: (
+                32000, np.zeros(32000, dtype=np.int16)))
+        _, _, s1 = engine.generate(cfg, layout, "hi", "ko", device="cpu")
+        _, _, s2 = engine.generate(cfg, layout, "hi again", "ko",
+                                   device="cpu")
+        assert len(loads) == 1 and s2["resident"] is True
+        assert s1["loads"] == s2["loads"] == 1
+        # weight change reloads
+        cfg["generation"]["s1_weights"] = "weights/other.ckpt"
+        engine.generate(cfg, layout, "hi", "ko", device="cpu")
+        assert len(loads) == 2
+
+
+def test_resident_server_ping_request_idle():
+    import threading
+    from sori.resident import request, serve
+    port = 18799
+    t = threading.Thread(
+        target=serve, kwargs={"port": port, "idle_timeout_s": 2,
+                              "handler": lambda req: {"ok": True,
+                                                      "echo": req["text"]}},
+        daemon=True)
+    t.start()
+    import time
+    for _ in range(50):
+        try:
+            assert request({"ping": True}, port=port, timeout=1)["pong"]
+            break
+        except OSError:
+            time.sleep(0.1)
+    assert request({"text": "hello"}, port=port)["echo"] == "hello"
+    t.join(timeout=5)
+    assert not t.is_alive()  # idle timeout exited
+
+
+def test_import_synthetic_with_transcribe_cmd():
+    from sori import dataset
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        sr = 32000
+        tone = (np.sin(2 * np.pi * 200 * np.arange(sr * 4) / sr)
+                * 12000).astype(np.int16)
+        y = np.concatenate([tone, np.zeros(sr, dtype=np.int16), tone])
+        src = Path(td) / "src.wav"
+        wavfile.write(str(src), sr, y)
+        out = dataset.import_audio(
+            cfg, layout, str(src), "ko",
+            transcribe_cmd="echo imported sentence")
+        assert out == [layout.import_list]
+        rows = layout.import_list.read_text(encoding="utf-8").splitlines()
+        assert rows and "imported sentence" in rows[0]
+
+
+def test_import_missing_extra_graceful():
+    from sori.dataset import _require_extra
+    from sori.errors import SoriError
+    try:
+        _require_extra("definitely_not_a_real_module_xyz")
+        raise AssertionError("should raise")
+    except SoriError as e:
+        assert "sori[import]" in str(e)
+
+
+def test_status_metrics_summary():
+    from sori.cli import _metrics_summary
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        assert _metrics_summary(layout) is None
+        layout.reports.mkdir(parents=True, exist_ok=True)
+        (layout.reports / "sweep.json").write_text(json.dumps({
+            "rows": [{"config": "a", "cosine": 0.9,
+                      "articulation_error_pct": 13.0}]}),
+            encoding="utf-8")
+        summary = _metrics_summary(layout)
+        assert "cos=0.900" in summary and "+13.0%" in summary
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

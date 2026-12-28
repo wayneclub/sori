@@ -98,7 +98,9 @@ def cmd_import(args):
         cfg, layout, args.input, args.language,
         start_index=args.start_index,
         vocal_isolation_cmd=args.vocal_isolation_cmd,
-        transcribe_cmd=args.transcribe_cmd)
+        transcribe_cmd=args.transcribe_cmd,
+        separate=args.separate, transcribe=args.transcribe,
+        whisper_model=args.whisper_model)
     if not out:
         print("no transcribed clips yet; fill transcripts, then rerun "
               "or merge manually before preprocess")
@@ -172,11 +174,29 @@ def cmd_generate(args):
         print("active:", _registry().get("active"))
         return 0 if args.list else 2
     args.character = name
+    if args.resident:
+        from .resident import ensure_server, request
+        ensure_server(port=args.port, idle_timeout_s=args.idle_timeout)
+        resp = request({"character": name, "text": args.text,
+                        "language": args.language, "output": args.output,
+                        "device": args.device, "force": args.force},
+                       port=args.port)
+        if not resp.get("ok"):
+            raise SoriError(f"resident server: {resp.get('error')}")
+        print(f"wrote {resp['output']} {resp['duration_s']}s "
+              f"(load {resp['load_s']}s gen {resp['gen_s']}s"
+              f"{', model already resident' if resp['resident'] else ''})")
+        return 0
     cfg, layout, state = _load(args)
     state.require("generate", force=args.force)
     evaluate.generate(cfg, layout, args.text, args.language, args.output,
                       device=args.device)
     return 0
+
+
+def cmd_serve(args):
+    from .resident import serve
+    return serve(port=args.port, idle_timeout_s=args.idle_timeout)
 
 
 def cmd_score(args):
@@ -197,7 +217,7 @@ def cmd_benchmark(args):
     from . import evaluate
     cfg, layout, _ = _load(args)
     evaluate.benchmark(cfg, layout, threads=args.threads,
-                       out_dir=args.out_dir)
+                       out_dir=args.out_dir, resident=args.resident)
     return 0
 
 
@@ -240,6 +260,31 @@ def cmd_doctor(args):
         except ImportError:
             print(f"warn optional module {mod} missing "
                   f"(metrics F0 / generation need it)")
+    for mod, extra in (("yt_dlp", "import"), ("faster_whisper", "import"),
+                       ("demucs", "import")):
+        import importlib.util
+        if importlib.util.find_spec(mod) is not None:
+            check(f"optional module {mod}", True)
+        else:
+            print(f"warn optional module {mod} missing "
+                  f"(sori import extras: pip install 'sori[{extra}]')")
+    # GPU / CUDA (training + sweep); absence is fine for CPU generation
+    try:
+        import torch
+        if torch.cuda.is_available():
+            check(f"CUDA GPU {torch.cuda.get_device_name(0)}", True)
+        else:
+            print("warn no CUDA GPU visible (training/sweep want one; "
+                  "CPU generation still works). If this is the training "
+                  "PC, torch may be a CPU build: reinstall from the "
+                  "CUDA index, see docs/INSTALL.md")
+    except ImportError:
+        print("warn torch missing; GPU check skipped")
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        check("nvidia-smi", True)
+    else:
+        print("warn nvidia-smi not on PATH (no NVIDIA driver tools here)")
     check("FISH_REFERENCE_ID set (value hidden)",
           bool(os.environ.get("FISH_REFERENCE_ID")),
           "only needed for sori capture; set in environment, never commit")
@@ -250,6 +295,18 @@ def cmd_doctor(args):
             gdir = Path(cfg["paths"]["gptsovits_dir"]).expanduser()
             check("paths.gptsovits_dir exists", gdir.is_dir(),
                   f"edit character.yaml: {gdir}")
+            if gdir.is_dir():
+                pre = gdir / "GPT_SoVITS" / "pretrained_models"
+                for sub in ("chinese-hubert-base",
+                            "chinese-roberta-wwm-ext-large", "sv"):
+                    check(f"pretrained {sub}", (pre / sub).is_dir(),
+                          "run setup-pc / download pretrained models, "
+                          "see docs/INSTALL.md")
+            g = cfg["generation"]
+            for key in ("s1_weights", "s2_weights"):
+                w = layout.resolve(g[key])
+                check(f"generation.{key} exists", w.is_file(),
+                      f"train first or fix character.yaml: {w}")
             for lang in cfg["languages"]:
                 ref = layout.resolve(cfg["references"][lang]["path"])
                 check(f"reference {lang} exists", ref.is_file(), str(ref))
@@ -266,6 +323,37 @@ def cmd_doctor(args):
     return 1 if failed else 0
 
 
+def _metrics_summary(layout):
+    """One-line best-metrics summary from reports/, if any exist."""
+    reports = layout.reports
+    if not reports.is_dir():
+        return None
+    bits = []
+    sweep = reports / "sweep.json"
+    if sweep.is_file():
+        try:
+            data = json.loads(sweep.read_text(encoding="utf-8"))
+            rows = [r for r in data.get("rows", [])
+                    if r.get("cosine") is not None]
+            if rows:
+                best = max(rows, key=lambda r: r["cosine"])
+                bits.append(f"sweep best cos={best['cosine']:.3f} "
+                            f"artic={best['articulation_error_pct']:+.1f}% "
+                            f"({best['config']})")
+        except (ValueError, KeyError):
+            pass
+    for f in sorted(reports.glob("*-metrics.json")):
+        try:
+            table = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        for lang, m in table.items():
+            cos = m.get("cosine_vs_original")
+            if cos is not None:
+                bits.append(f"{f.stem} {lang} cos={cos:.3f}")
+    return "; ".join(bits) or None
+
+
 def cmd_status(args):
     names = [args.character] if args.character else list_characters()
     if not names:
@@ -278,6 +366,9 @@ def cmd_status(args):
         mark = " (active)" if name == active else ""
         print(f"{name}{mark}: stage={s['stage'] or 'none'} "
               f"done={','.join(s['done']) or '-'} next: {s['next']}")
+        summary = _metrics_summary(layout)
+        if summary:
+            print(f"  metrics: {summary}")
     return 0
 
 
@@ -321,6 +412,11 @@ def build_parser():
                    help="command template with {input} {output}")
     p.add_argument("--transcribe-cmd",
                    help="command template with {input}, transcript on stdout")
+    p.add_argument("--separate", action="store_true",
+                   help="Demucs vocal isolation (pip install 'sori[import]')")
+    p.add_argument("--transcribe", choices=["whisper"],
+                   help="faster-whisper transcripts (sori[import] extra)")
+    p.add_argument("--whisper-model", default="small")
     p.set_defaults(fn=cmd_import)
 
     p = sub.add_parser("preprocess", help="silence-trim derived dataset")
@@ -374,7 +470,19 @@ def build_parser():
     p.add_argument("--force", action="store_true",
                    help="generate before approval (recorded nowhere; "
                         "audition use)")
+    p.add_argument("--resident", action="store_true",
+                   help="use resident server (model stays loaded; "
+                        "started automatically if needed)")
+    p.add_argument("--port", type=int, default=18765)
+    p.add_argument("--idle-timeout", type=int, default=900,
+                   help="resident server idle exit seconds (0=never)")
     p.set_defaults(fn=cmd_generate)
+
+    p = sub.add_parser("serve", help="resident generation server (foreground)")
+    p.add_argument("--port", type=int, default=18765)
+    p.add_argument("--idle-timeout", type=int, default=900,
+                   help="exit after N idle seconds (0=never)")
+    p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("score", help="score WAVs vs originals -> JSON")
     p.add_argument("--dir", required=True)
@@ -396,6 +504,9 @@ def build_parser():
     char(p)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--out-dir", default="benchmark-out")
+    p.add_argument("--resident", action="store_true",
+                   help="render twice via resident engine; second call "
+                        "shows reload cost saved")
     p.set_defaults(fn=cmd_benchmark)
 
     p = sub.add_parser("setup-pc", help="training PC environment (dry-run)")

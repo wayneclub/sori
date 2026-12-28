@@ -18,6 +18,7 @@ CLAUSE_PAUSE_S = 0.30  # default; config generation.clause_pause_s
 
 
 def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
+    import os
     import sys
     sys.path.insert(0, str(gptsovits_dir))
     sys.path.insert(0, str(Path(gptsovits_dir) / "GPT_SoVITS"))
@@ -34,7 +35,14 @@ def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
                                    / "pretrained_models"
                                    / "chinese-hubert-base"),
     }})
-    return TTS(cfg)
+    # Upstream resolves some pretrained paths relative to cwd;
+    # load from inside the GPT-SoVITS checkout, then restore.
+    cwd = os.getcwd()
+    try:
+        os.chdir(gptsovits_dir)
+        return TTS(cfg)
+    finally:
+        os.chdir(cwd)
 
 
 def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,
