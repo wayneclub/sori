@@ -218,7 +218,15 @@ def cmd_doctor(args):
     check(f"python {sys.version.split()[0]}", sys.version_info >= (3, 10),
           "need Python >= 3.10")
     for tool in ("ffmpeg", "ffprobe", "git", "ssh", "scp"):
-        check(tool, shutil.which(tool), f"install {tool} and put on PATH")
+        found = shutil.which(tool)
+        if not found and tool in ("ffmpeg", "ffprobe"):
+            # training-PC layout: <base>/tools/ffmpeg/bin beside the repo
+            for cand in (Path.cwd() / "tools" / "ffmpeg" / "bin",
+                         Path.cwd().parent / "tools" / "ffmpeg" / "bin"):
+                if (cand / f"{tool}.exe").is_file() or (cand / tool).is_file():
+                    found = str(cand)
+                    break
+        check(tool, found, f"install {tool} and put on PATH")
     for mod in ("numpy", "scipy"):
         try:
             __import__(mod)
