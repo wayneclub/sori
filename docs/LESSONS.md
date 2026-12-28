@@ -32,7 +32,7 @@ in (breath/irregular pauses TTS data cannot teach).
 A capture script matched "402" inside the output filename
 `clip_402.wav` and reported false "402 insufficient credit" stops.
 Parse only non-zero exits with an explicit HTTP status pattern, and
-scrub paths/filenames first. (Stage 01 implements this.)
+scrub paths/filenames first. (sori/dataset.py implements this.)
 
 ## Architecture and process
 - Train on GPU, generate locally on CPU; do not make daily generation

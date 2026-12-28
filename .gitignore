@@ -16,26 +16,28 @@
 *.pem
 credentials*
 *secret*
-# Per-character working data (template stays tracked)
-characters/*/data/
-characters/*/data-trim/
-characters/*/weights/
-characters/*/audition/
-characters/*/backup/
+# Per-character working data (only _template is tracked)
+characters/*
+!characters/_template/
+!characters/_template/**
+characters/registry.json
+# Run outputs anywhere
 data/
 weights/
 audition/
 backup/
-__pycache__/
-*.pyc
-.venv/
-venv/
-# sori run outputs
-pc_config_*.json
+reports/
+state.json
+pc_config*.json
 stage_status_*.json
 audition_job_*.json
 scores.json
 benchmark-out/
 *-data.zip
-characters/*/weights-*/
-characters/*/pc_config*.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/

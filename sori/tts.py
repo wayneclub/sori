@@ -1,0 +1,93 @@
+"""GPT-SoVITS inference wrapper + clause assembly.
+
+Generation rules learned by measurement:
+- cut5 (punctuation splitting), never cut1: cut1 compresses pauses.
+- Korean: clause-by-clause generation + fixed 0.30 s pause assembly
+  sounds natural; Chinese clause assembly does not (comma clauses get
+  sentence-final intonation, seams sound fake) -> Chinese whole-sentence.
+- Chinese generation uses a Chinese reference clip; Korean uses Korean.
+- No speed_factor masking: pacing defects get diagnosed, not slowed.
+"""
+import re
+from pathlib import Path
+
+import numpy as np
+from scipy.io import wavfile
+
+CLAUSE_PAUSE_S = 0.30  # default; config generation.clause_pause_s
+
+
+def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
+    import sys
+    sys.path.insert(0, str(gptsovits_dir))
+    sys.path.insert(0, str(Path(gptsovits_dir) / "GPT_SoVITS"))
+    from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
+    cfg = TTS_Config({"custom": {
+        "device": device, "is_half": device == "cuda",
+        "version": "v2ProPlus",
+        "t2s_weights_path": str(s1_weights),
+        "vits_weights_path": str(s2_weights),
+        "bert_base_path": str(Path(gptsovits_dir) / "GPT_SoVITS"
+                              / "pretrained_models"
+                              / "chinese-roberta-wwm-ext-large"),
+        "cnhuhbert_base_path": str(Path(gptsovits_dir) / "GPT_SoVITS"
+                                   / "pretrained_models"
+                                   / "chinese-hubert-base"),
+    }})
+    return TTS(cfg)
+
+
+def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,
+         temperature=0.8, top_k=15, top_p=1.0, seed=123,
+         repetition_penalty=1.35):
+    chunks, sr = [], None
+    for sr, audio in tts.run({
+            "text": text, "text_lang": lang,
+            "ref_audio_path": str(ref_wav), "prompt_text": ref_text,
+            "prompt_lang": ref_lang, "top_k": top_k, "top_p": top_p,
+            "temperature": temperature, "batch_size": 1,
+            "text_split_method": "cut5", "speed_factor": 1.0,
+            "seed": seed, "repetition_penalty": repetition_penalty}):
+        chunks.append(np.asarray(audio))
+    return sr, np.concatenate(chunks)
+
+
+def _trim_edges(y, thresh=0.01):
+    idx = np.where(np.abs(y) > thresh * np.abs(y).max())[0]
+    return y[idx[0]:idx[-1] + 1] if len(idx) else y
+
+
+def split_clauses(text):
+    parts = re.split(r"(?<=[.!?。！？])\s+", text.strip())
+    return [p for p in parts if p]
+
+
+def generate(tts, text, lang, ref_wav, ref_text, ref_lang, mode=None,
+             clause_pause_s=CLAUSE_PAUSE_S, **kw):
+    """Return (sr, samples). mode 'clause' (default for ko) assembles
+    clause by clause; 'whole' (default for zh) is whole-sentence cut5.
+    Config generation.modes overrides per language."""
+    if mode is None:
+        mode = "clause" if lang == "ko" else "whole"
+    clauses = split_clauses(text)
+    if mode == "clause" and len(clauses) > 1:
+        sr, parts = None, []
+        for c in clauses:
+            sr, y = _gen(tts, c, lang, ref_wav, ref_text, ref_lang, **kw)
+            parts.append(_trim_edges(y))
+        gap = np.zeros(int(sr * clause_pause_s), dtype=parts[0].dtype)
+        lead = np.zeros(int(sr * 0.10), dtype=parts[0].dtype)
+        tail = np.zeros(int(sr * 0.15), dtype=parts[0].dtype)
+        seq = [lead]
+        for i, part in enumerate(parts):
+            if i:
+                seq.append(gap)
+            seq.append(part)
+        seq.append(tail)
+        return sr, np.concatenate(seq)
+    return _gen(tts, text, lang, ref_wav, ref_text, ref_lang, **kw)
+
+
+def save_wav(path, sr, y):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    wavfile.write(str(path), sr, y)

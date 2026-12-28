@@ -6,22 +6,72 @@ metrics, audition, then generate daily speech locally. Built so anyone
 can train their own character voice and stop depending on a hosted TTS
 API. Share the method and code; never share the voice itself.
 
+One package, one CLI, one config schema, one explicit stage flow:
+
+```
+init-character -> capture/import -> preprocess -> train -> sweep
+               -> audition -> approve -> generate
+```
+
+State is recorded per character (`state.json`); commands refuse
+out-of-order runs and tell you the next step (`sori status`).
+
+## Quickstart
+
+```bash
+pip install -e .            # provides `sori` (or: python -m sori)
+sori doctor                 # environment check
+
+sori init-character mycharacter
+# edit characters/mycharacter/character.yaml
+#   paths.gptsovits_dir, hosts.train (local or ssh), references,
+#   audition sentences; put reference clips in refs/
+# edit characters/mycharacter/sentences.txt  (lang|tag|sentence)
+export FISH_REFERENCE_ID=...   # runtime only, never committed
+
+sori capture    --character mycharacter        # Fish TTS dataset
+# and/or import recordings you supply (real speech = naturalness):
+sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko
+sori preprocess --character mycharacter        # silence-trim derived set
+sori train      --character mycharacter        # dry-run plan
+sori train      --character mycharacter --execute   # local or SSH GPU PC
+sori sweep      --character mycharacter --s1 weights/...-e5.ckpt \
+                --s1 weights/...-e15.ckpt --s2 weights/..._e6.pth
+sori audition   --character mycharacter --label A \
+                --s1 weights/...-e5.ckpt --s2 weights/..._e6.pth
+# listen. Your ear decides; metrics only guide.
+sori approve    --character mycharacter
+sori generate   --language ko --text "..." --output out.wav
+sori status
+```
+
 ## Architecture
 
-- **Training** runs on a GPU machine (home PC / workstation / Colab).
-  It only needs to be awake for training runs.
+- **Training** runs on a GPU machine (home PC / workstation / Colab),
+  awake only for training runs. `hosts.train.kind: ssh` syncs the sori
+  package + dataset zip, trains, pulls weights back.
 - **Daily generation** runs locally on CPU where the assistant lives.
   Measured: model load ~17-19 s, warm short line ~20 s, peak ~5 GB RAM
   on a small shared-CPU VM. Not realtime; a resident model saves reload.
-- **Characters are separate**: one folder per character with its own
-  dataset, reference clip, weights and config. Never mix characters
-  into one dataset; audition and approve each character separately.
+- **Characters are separate**: one folder per character (config, data,
+  references, weights, reports, state), registered in
+  `characters/registry.json`; `approve` sets the active character.
+  Never mix characters; audition and approve each separately.
+
+Details: [ARCHITECTURE](docs/ARCHITECTURE.md) ·
+[INSTALL](docs/INSTALL.md) · [PC-TRAINING](docs/PC-TRAINING.md) ·
+[METRICS](docs/METRICS.md) · [LESSONS](docs/LESSONS.md) ·
+[CHANGELOG](CHANGELOG.md)
+
+Old numbered scripts (`pipeline/01_*.py`, `tools/`, `setup/`, `train/`)
+remain as deprecated thin wrappers forwarding to the CLI; all logic
+lives in the `sori/` package.
 
 ## Privacy rules (non-negotiable)
 
 - Training audio and trained weights never enter this repo
-  (`.gitignore` blocks audio/weights; verify before every commit).
-  Publishing weights effectively publishes the voice.
+  (`.gitignore` blocks audio/weights and whole character folders;
+  verify before every commit). Publishing weights publishes the voice.
 - API keys and voice reference IDs never enter files, scripts, logs or
   chat. Pass them via environment / secure credential store at runtime.
 - Only clone a voice you have the right to use. Operate a supplied
@@ -29,61 +79,20 @@ API. Share the method and code; never share the voice itself.
 - The user judges likeness by ear and approves before any voice switch.
   Metrics guide tuning; they do not replace the ear.
 
-## Quickstart
-
-```bash
-cp -r characters/_template characters/mycharacter
-# edit characters/mycharacter/config.yaml (languages, paths, GPU host)
-export FISH_API_KEY=...            # or your connector's credential flow
-export FISH_REFERENCE_ID=...       # runtime only, never committed
-
-python3 pipeline/01_capture_fish.py --character mycharacter \
-    --sentences characters/mycharacter/sentences.txt --model s3-pro-free
-# and/or import recordings you supply:
-python3 pipeline/02_import_audio.py --character mycharacter \
-    --input ~/recordings/session1.mp4 --language ko
-
-python3 pipeline/03_preprocess.py --character mycharacter
-python3 pipeline/04_train.py --character mycharacter --dry-run
-python3 tools/remote_train.py --character mycharacter --execute  # PC GPU
-python3 pipeline/05_sweep.py --character mycharacter
-python3 pipeline/06_audition.py --character mycharacter
-python3 pipeline/07_generate.py --character mycharacter \
-    --language ko --text "..." --output out.wav
-```
-
-## Pipeline stages
-
-| Stage | Script | Purpose |
-|---|---|---|
-| 01 | `01_capture_fish.py` | Sentence list -> Fish Audio TTS dataset, resume-friendly |
-| 02 | `02_import_audio.py` | User-supplied video/audio -> segmented, transcribed clips |
-| 03 | `03_preprocess.py` | Silence trim, loudness norm, format verify, stats |
-| 04 | `04_train.py` | GPT-SoVITS v2ProPlus s2/s1 fine-tune, local or SSH GPU |
-| 05 | `05_sweep.py` | Parameter grid + metrics + Pareto front |
-| 06 | `06_audition.py` | Fixed sentences, MP3s + metrics table |
-| 07 | `07_generate.py` | Daily local generation, character registry |
-| 08 | `08_score.py` | Score WAVs vs originals -> JSON (run where WAVs are) |
-
-PC training code lives in `train/` (`pc_runner.py` stages:
-prepare/preprocess/s2/s1/audition, `pc_audition.py`), environment
-setup in `setup/` (`setup_pc.py`, `download_pretrained.py`), and
-workstation tools in `tools/` (`remote_train.py` one-command
-sync/train/pull, `backup.py` checksum backups, `benchmark_cpu.py`).
-
-Docs: [INSTALL](docs/INSTALL.md) · [PC-TRAINING](docs/PC-TRAINING.md) ·
-[METRICS](docs/METRICS.md) · [LESSONS](docs/LESSONS.md)
-
 ## Dataset guidance
 
 - ~600 clips / ~45 min works well (e.g. 460 primary-language +
   140 secondary). Long sentences (4-6 s) matter: short clips teach
   compressed articulation. Cover moods separately and tag them so
   training can include/exclude subsets.
-- Keep a clean 5-10 s reference clip separate from training lines.
+- Keep a clean 5-10 s reference clip per language in `refs/`, separate
+  from training lines. Chinese generation uses a Chinese reference.
 - Transcript must match audio exactly. Verify every clip (32 kHz mono
-  s16le, non-silent) and back up with checksums before training.
+  s16le, non-silent) and back up with checksums (`sori backup`)
+  before training.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The license covers this code only; it grants no rights to any voice, recording, or trained weights, which stay with their owners and are never included in this repository.
+MIT. See [LICENSE](LICENSE). The license covers this code only; it
+grants no rights to any voice, recording, or trained weights, which
+stay with their owners and are never included in this repository.

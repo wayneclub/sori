@@ -8,3 +8,5 @@ matplotlib>=3.8
 # Training env (known working, install CUDA or CPU build to match machine):
 # torch==2.7.1  (cu126 on Windows GPU, cpu on Linux)
 # transformers==4.57.6
+# sori core itself needs only numpy+scipy (see pyproject.toml);
+# librosa/matplotlib above are for metrics plots/F0.

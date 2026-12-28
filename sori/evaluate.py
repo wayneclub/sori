@@ -1,0 +1,198 @@
+"""Evaluation + generation: sweep, audition, score, generate, benchmark.
+
+Discipline: same fixed sentences, one variable at a time, Pareto front
+not one winner, held-out validation before deciding, user's ear is
+the final judge -- no voice switch before explicit approval.
+"""
+import itertools
+import json
+import subprocess
+from pathlib import Path
+
+from .errors import SoriError
+from .metrics import naturalness, pareto, score_clip
+
+
+def _gen_kwargs(cfg, temperature=None, top_k=None, seed=None):
+    g = cfg["generation"]
+    return {"temperature": temperature if temperature is not None
+            else g["temperature"],
+            "top_k": top_k if top_k is not None else g["top_k"],
+            "top_p": g["top_p"],
+            "seed": seed if seed is not None else g["seed"],
+            "repetition_penalty": g["repetition_penalty"]}
+
+
+def _reference(cfg, layout, lang):
+    ref = cfg["references"].get(lang) or cfg["references"]["ko"]
+    return layout.resolve(ref["path"]), ref["text"], lang
+
+
+def _load(cfg, layout, s1, s2, device):
+    from .tts import load_tts
+    return load_tts(cfg["paths"]["gptsovits_dir"], layout.resolve(s1),
+                    layout.resolve(s2), device=device)
+
+
+def _render(cfg, layout, tts, text, lang, **kw):
+    from .tts import generate
+    ref_wav, ref_text, ref_lang = _reference(cfg, layout, lang)
+    return generate(tts, text, lang, ref_wav, ref_text, ref_lang,
+                    mode=cfg["generation"]["modes"].get(lang),
+                    clause_pause_s=cfg["generation"]["clause_pause_s"],
+                    **_gen_kwargs(cfg, **kw))
+
+
+def sweep(cfg, layout, s1_list, s2_list, device="cuda",
+          temperatures=(0.6, 0.8, 1.0), top_ks=(5, 15), seeds=(42, 123)):
+    from .tts import save_wav
+    lang = cfg["languages"][0]
+    text = cfg["audition"]["sentences"][lang]
+    original = layout.resolve(cfg["audition"]["originals"][lang])
+    if not text or not original.is_file():
+        raise SoriError(f"audition sentence/original for {lang} missing "
+                        f"in config or at {original}")
+    orig = score_clip(original, text)
+    out_dir = layout.audition / "sweep"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for s1, s2 in itertools.product(s1_list, s2_list):
+        tts = _load(cfg, layout, s1, s2, device)
+        for temp, k, seed in itertools.product(temperatures, top_ks, seeds):
+            name = f"{Path(s1).stem}-{Path(s2).stem}-t{temp}-k{k}-s{seed}.wav"
+            path = out_dir / name
+            sr, y = _render(cfg, layout, tts, text, lang,
+                            temperature=temp, top_k=k, seed=seed)
+            save_wav(path, sr, y)
+            m = score_clip(path, text, original=original)
+            rows.append({
+                "config": name, "s1": s1, "s2": s2, "temperature": temp,
+                "top_k": k, "seed": seed,
+                "cosine": m.get("cosine_vs_original"),
+                "duration_s": m["duration_s"],
+                "silence_ratio": m["silence_ratio"],
+                "articulation_error_pct": round(
+                    100 * (m["articulation_cps"]
+                           / orig["articulation_cps"] - 1), 1),
+                "f0_error_pct": round(
+                    100 * (m["f0"]["median"] / orig["f0"]["median"] - 1), 1)
+                if m["f0"] and orig["f0"] else None,
+                "naturalness": naturalness(path)})
+            print(rows[-1])
+    scored = [r for r in rows if r["cosine"] is not None]
+    front = pareto(scored) if scored else []
+    layout.reports.mkdir(parents=True, exist_ok=True)
+    report = layout.reports / "sweep.json"
+    report.write_text(json.dumps({"original": orig, "rows": rows,
+                                  "pareto": front}, indent=2),
+                      encoding="utf-8")
+    print("Pareto front:")
+    for r in front:
+        print(f"  {r['config']} cos={r['cosine']:.4f} "
+              f"artic={r['articulation_error_pct']:+.1f}% "
+              f"f0={r['f0_error_pct']:+.1f}%")
+    return [report]
+
+
+def audition(cfg, layout, label, s1, s2, device="cpu", **kw):
+    from .tts import save_wav
+    layout.audition.mkdir(parents=True, exist_ok=True)
+    layout.reports.mkdir(parents=True, exist_ok=True)
+    tts = _load(cfg, layout, s1, s2, device)
+    table = {}
+    for lang in cfg["languages"]:
+        text = cfg["audition"]["sentences"].get(lang, "")
+        if not text:
+            continue
+        sr, y = _render(cfg, layout, tts, text, lang, **kw)
+        wav = layout.audition / f"{label}-{lang}.wav"
+        save_wav(wav, sr, y)
+        mp3 = wav.with_suffix(".mp3")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav),
+                        "-codec:a", "libmp3lame", "-q:a", "2", str(mp3)],
+                       check=True)
+        m = score_clip(wav, text, original=layout.resolve(
+            cfg["audition"]["originals"][lang]))
+        m["naturalness"] = naturalness(wav)
+        m["mp3"] = str(mp3)
+        table[lang] = m
+        print(lang, json.dumps(m, indent=2))
+    report = layout.reports / f"{label}-metrics.json"
+    report.write_text(json.dumps(table, indent=2), encoding="utf-8")
+    return [report]
+
+
+def score_dir(directory, manifest_path=None, sv_ckpt=None,
+              out="scores.json"):
+    """Score WAVs where they are; ship JSON back, not WAVs."""
+    directory = Path(directory)
+    manifest = (json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+                if manifest_path else {})
+    originals, texts = manifest.get("originals", {}), manifest.get("texts", {})
+    files = manifest.get("files") or [
+        {"path": p.name, "lang": "zh" if "-zh" in p.name else "ko"}
+        for p in sorted(directory.glob("*.wav"))]
+    rows = []
+    for item in files:
+        path = directory / item["path"]
+        lang = item["lang"]
+        text = item.get("text", texts.get(lang, ""))
+        original = originals.get(lang)
+        row = {"file": item["path"], "lang": lang}
+        row.update(score_clip(path, text,
+                              directory / original if original else None))
+        row["naturalness"] = naturalness(path)
+        if sv_ckpt and original:
+            from .metrics import speaker_cosine
+            row["cosine_vs_original"] = speaker_cosine(
+                path, directory / original, sv_ckpt=sv_ckpt)
+        rows.append(row)
+        print(item["path"], json.dumps(row, ensure_ascii=False))
+    Path(out).write_text(json.dumps(rows, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    print(f"wrote {out} ({len(rows)} rows)")
+    return [Path(out)]
+
+
+def generate(cfg, layout, text, language, output, device=None):
+    from .tts import save_wav
+    g = cfg["generation"]
+    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"],
+                device or g["device"])
+    sr, y = _render(cfg, layout, tts, text, language)
+    save_wav(output, sr, y)
+    if str(output).endswith(".mp3"):
+        tmp = str(output) + ".tmp.mp3"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(output),
+                        "-codec:a", "libmp3lame", "-q:a", "2", tmp],
+                       check=True)
+        Path(tmp).replace(output)
+    print(f"wrote {output} {len(y) / sr:.2f}s")
+    return [Path(output)]
+
+
+def benchmark(cfg, layout, threads=4, out_dir="benchmark-out"):
+    """CPU generation benchmark: load time, RTF, peak RSS."""
+    import resource
+    import time
+
+    import torch
+    from .tts import save_wav
+    torch.set_num_threads(threads)
+    g = cfg["generation"]
+    t0 = time.time()
+    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"], "cpu")
+    rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+    print(f"load {time.time() - t0:.1f}s peak_rss {rss():.1f}GB")
+    for lang in cfg["languages"]:
+        text = cfg["audition"]["sentences"].get(lang, "")
+        if not text:
+            continue
+        t0 = time.time()
+        sr, y = _render(cfg, layout, tts, text, lang)
+        dt, dur = time.time() - t0, len(y) / sr
+        out = Path(out_dir) / f"benchmark-{lang}.wav"
+        save_wav(out, sr, y)
+        print(f"{lang}: gen {dt:.1f}s audio {dur:.2f}s RTF {dt/dur:.1f} "
+              f"peak_rss {rss():.1f}GB -> {out}")
+    return []

@@ -1,0 +1,126 @@
+"""Training-PC environment setup + official pretrained download.
+
+Known-working order: clone GPT-SoVITS, venv, CUDA torch FIRST, then
+requirements, then re-assert CUDA torch (requirements can silently
+replace it with a CPU build), pin transformers, extra deps, download
+official pretrained models only (never community voice models),
+verify CUDA loudly. Dry-run by default.
+Detached SSH processes die with the session unless launched via WMI
+Win32_Process.Create (docs/PC-TRAINING.md).
+"""
+import subprocess
+import sys
+from pathlib import Path
+
+TORCH = "torch==2.7.1+cu126"
+TORCHAUDIO = "torchaudio==2.7.1+cu126"
+CUDA_INDEX = "https://download.pytorch.org/whl/cu126"
+TRANSFORMERS = "transformers==4.57.6"
+EXTRA_DEPS = ["matplotlib", "resampy", "eunjeon", "fast_langdetect",
+               "huggingface_hub"]
+
+
+def steps(base: Path):
+    repo = base / "GPT-SoVITS"
+    py = base / "venv" / "Scripts" / "python.exe"
+    return [
+        ("clone GPT-SoVITS (official)",
+         ["git", "clone", "https://github.com/RVC-Boss/GPT-SoVITS.git",
+          str(repo)]),
+        ("create venv", [sys.executable, "-m", "venv", str(base / "venv")]),
+        ("upgrade pip", [str(py), "-m", "pip", "install", "-U", "pip"]),
+        ("install CUDA torch FIRST",
+         [str(py), "-m", "pip", "install", TORCH, TORCHAUDIO,
+          "--index-url", CUDA_INDEX]),
+        ("install GPT-SoVITS requirements",
+         [str(py), "-m", "pip", "install", "-r",
+          str(repo / "requirements.txt")]),
+        ("re-assert CUDA torch (requirements may have replaced it)",
+         [str(py), "-m", "pip", "install", "--force-reinstall",
+          TORCH, TORCHAUDIO, "--index-url", CUDA_INDEX]),
+        ("pin transformers + extra deps",
+         [str(py), "-m", "pip", "install", TRANSFORMERS, *EXTRA_DEPS]),
+        ("download official pretrained models",
+         [str(py), "-m", "sori.setup_env", "--repo", str(repo)]),
+        ("verify CUDA",
+         [str(py), "-c",
+          "import torch; assert torch.cuda.is_available(), "
+          "'CUDA missing -- CPU fallback would take hours'; "
+          "print(torch.__version__, torch.cuda.get_device_name(0), "
+          "torch.cuda.get_device_properties(0).total_memory // 2**20, "
+          "'MiB')"]),
+    ]
+
+
+def setup_pc(base, execute=False):
+    base = Path(base)
+    for name, cmd in steps(base):
+        print(f"\n# {name}\n  {' '.join(cmd)}")
+        if execute:
+            if name.startswith("clone") and (base / "GPT-SoVITS").exists():
+                print("  (already cloned, skipping)")
+                continue
+            subprocess.run(cmd, check=True)
+    if not execute:
+        print("\ndry-run only; pass --execute to run. Also install ffmpeg "
+              "and put it on PATH (or <base>/tools/ffmpeg/bin).")
+    return 0
+
+
+
+def download_pretrained(repo=".", with_v5=False):
+    from huggingface_hub import snapshot_download
+
+    repo = Path(repo).resolve()
+    pm = repo / "GPT_SoVITS" / "pretrained_models"
+    pm.mkdir(parents=True, exist_ok=True)
+    patterns = [
+        "v2Pro/s2Gv2ProPlus.pth", "v2Pro/s2Dv2ProPlus.pth",
+        "sv/pretrained_eres2netv2w24s4ep4.ckpt", "s1v3.ckpt",
+        "chinese-hubert-base/*", "chinese-roberta-wwm-ext-large/*",
+    ]
+    if with_v5:
+        patterns.append("gsv-v5-pretrained/s2Gv5dev.pth")
+    snapshot_download("lj1995/GPT-SoVITS", local_dir=str(pm),
+                      allow_patterns=patterns)
+    # Fallbacks if hubert/roberta are absent from that repo snapshot.
+    if not (pm / "chinese-hubert-base" / "pytorch_model.bin").exists():
+        snapshot_download("TencentGameMate/chinese-hubert-base",
+                          local_dir=str(pm / "chinese-hubert-base"))
+    if not (pm / "chinese-roberta-wwm-ext-large"
+            / "pytorch_model.bin").exists():
+        snapshot_download("hfl/chinese-roberta-wwm-ext-large",
+                          local_dir=str(pm
+                                        / "chinese-roberta-wwm-ext-large"))
+    g2pw = repo / "GPT_SoVITS" / "text" / "G2PWModel"
+    if not g2pw.exists():
+        zpath = pm / "G2PWModel.zip"
+        urllib.request.urlretrieve(
+            "https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained"
+            "/resolve/main/G2PWModel.zip", zpath)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(repo / "GPT_SoVITS" / "text")
+    required = ["v2Pro/s2Gv2ProPlus.pth", "v2Pro/s2Dv2ProPlus.pth",
+                "sv/pretrained_eres2netv2w24s4ep4.ckpt", "s1v3.ckpt",
+                "chinese-hubert-base/pytorch_model.bin",
+                "chinese-roberta-wwm-ext-large/pytorch_model.bin"]
+    for rel in required:
+        p = pm / rel
+        print(rel, p.exists(), p.stat().st_size if p.exists() else "-")
+        assert p.exists(), f"missing {rel}"
+    print("G2PWModel exists:", g2pw.exists())
+    return 0
+
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="download pretrained models")
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--with-v5", action="store_true")
+    args = ap.parse_args(argv)
+    return download_pretrained(args.repo, args.with_v5)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

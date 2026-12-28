@@ -1,0 +1,422 @@
+"""Unified CLI: `sori <command>` or `python -m sori <command>`.
+
+Flow (state machine enforces order, --force overrides):
+  init-character -> capture/import -> preprocess -> train -> sweep
+  -> audition -> approve -> generate
+Plus: score, backup, doctor, status, setup-pc, benchmark.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from . import __version__
+from .config import (CHARACTERS, REGISTRY, Layout, character_dir,
+                     list_characters, load_character, template_yaml)
+from .errors import SoriError
+from .state import State
+
+
+# --------------------------------------------------------------- registry
+def _registry():
+    if REGISTRY.is_file():
+        try:
+            return json.loads(REGISTRY.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+    return {"characters": {}, "active": None}
+
+
+def _save_registry(reg):
+    REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    REGISTRY.write_text(json.dumps(reg, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+
+
+def _register(name):
+    reg = _registry()
+    reg["characters"][name] = {"dir": f"characters/{name}"}
+    _save_registry(reg)
+
+
+# ---------------------------------------------------------------- helpers
+def _load(args):
+    cfg, layout = load_character(args.character)
+    return cfg, layout, State(layout)
+
+
+def _transition(state, command, stage, inputs, outputs, force, note=""):
+    forced = state.require(command, force=force)
+    dropped = state.record(stage, inputs=inputs, outputs=outputs,
+                           forced=forced, note=note)
+    print(f"stage: {stage}" + (f" (invalidated {dropped})" if dropped else "")
+          + (" [forced]" if forced else ""))
+    return 0
+
+
+# --------------------------------------------------------------- commands
+def cmd_init_character(args):
+    base = character_dir(args.name)
+    if base.exists() and any(base.iterdir()) and not args.force:
+        raise SoriError(f"{base} already exists; use --force to refill "
+                        f"missing files (existing data is kept)")
+    layout = Layout(base).ensure()
+    if not layout.config.is_file() or args.force:
+        layout.config.write_text(template_yaml(args.name), encoding="utf-8")
+    if not layout.sentences.is_file():
+        example = CHARACTERS / "_template" / "sentences.example.txt"
+        layout.sentences.write_text(
+            example.read_text(encoding="utf-8") if example.is_file()
+            else "# lang|tag|sentence\n", encoding="utf-8")
+    _register(args.name)
+    print(f"initialized {base}\n"
+          f"  edit character.yaml (paths, hosts, references, sentences)\n"
+          f"  put reference clips in refs/, sentences in sentences.txt\n"
+          f"  next: sori capture --character {args.name}")
+    return 0
+
+
+def cmd_capture(args):
+    from . import dataset
+    cfg, layout, state = _load(args)
+    state.require("capture", force=args.force)
+    sentences = args.sentences or layout.sentences
+    out = dataset.capture(cfg, layout, sentences, model=args.model,
+                          start_index=args.start_index,
+                          parallel=args.parallel, only=args.only)
+    return _transition(state, "capture", "dataset",
+                       [layout.config, sentences], out, args.force)
+
+
+def cmd_import(args):
+    from . import dataset
+    cfg, layout, state = _load(args)
+    state.require("import", force=args.force)
+    out = dataset.import_audio(
+        cfg, layout, args.input, args.language,
+        start_index=args.start_index,
+        vocal_isolation_cmd=args.vocal_isolation_cmd,
+        transcribe_cmd=args.transcribe_cmd)
+    if not out:
+        print("no transcribed clips yet; fill transcripts, then rerun "
+              "or merge manually before preprocess")
+        return 0
+    return _transition(state, "import", "dataset", [layout.config], out,
+                       args.force)
+
+
+def cmd_preprocess(args):
+    from . import dataset
+    cfg, layout, state = _load(args)
+    state.require("preprocess", force=args.force)
+    out = dataset.preprocess(cfg, layout, list_path=args.list)
+    return _transition(state, "preprocess", "preprocessed",
+                       [layout.config, layout.raw_list], out, args.force)
+
+
+def cmd_train(args):
+    from . import remote
+    cfg, layout, state = _load(args)
+    if args.execute:
+        state.require("train", force=args.force)
+    out = remote.train(cfg, layout, execute=args.execute,
+                       stages=args.stages, skip_sync=args.skip_sync)
+    if not args.execute:
+        return 0
+    return _transition(state, "train", "trained",
+                       [layout.config, layout.trim_list], out, args.force)
+
+
+def cmd_sweep(args):
+    from . import evaluate
+    cfg, layout, state = _load(args)
+    state.require("sweep", force=args.force)
+    out = evaluate.sweep(cfg, layout, args.s1, args.s2, device=args.device,
+                         temperatures=args.temperatures, top_ks=args.top_k,
+                         seeds=args.seeds)
+    return _transition(state, "sweep", "swept", [layout.config], out,
+                       args.force)
+
+
+def cmd_audition(args):
+    from . import evaluate
+    cfg, layout, state = _load(args)
+    state.require("audition", force=args.force)
+    out = evaluate.audition(cfg, layout, args.label, args.s1, args.s2,
+                            device=args.device,
+                            temperature=args.temperature,
+                            top_k=args.top_k, seed=args.seed)
+    return _transition(state, "audition", "auditioned", [layout.config],
+                       out, args.force)
+
+
+def cmd_approve(args):
+    cfg, layout, state = _load(args)
+    rc = _transition(state, "approve", "approved", [layout.config], [],
+                     args.force, note=args.note or "approved by ear")
+    reg = _registry()
+    reg["active"] = args.character
+    _save_registry(reg)
+    print(f"active character: {args.character} "
+          f"(sori generate now uses it by default)")
+    return rc
+
+
+def cmd_generate(args):
+    from . import evaluate
+    name = args.character or _registry().get("active")
+    if args.list or not name:
+        print("characters:", ", ".join(list_characters()) or "(none)")
+        print("active:", _registry().get("active"))
+        return 0 if args.list else 2
+    args.character = name
+    cfg, layout, state = _load(args)
+    state.require("generate", force=args.force)
+    evaluate.generate(cfg, layout, args.text, args.language, args.output,
+                      device=args.device)
+    return 0
+
+
+def cmd_score(args):
+    from . import evaluate
+    evaluate.score_dir(args.dir, manifest_path=args.manifest,
+                       sv_ckpt=args.sv_ckpt, out=args.out)
+    return 0
+
+
+def cmd_backup(args):
+    from .audio import backup_create, backup_verify
+    if args.action == "create":
+        return backup_create(args.src, args.dst)
+    return backup_verify(args.dir)
+
+
+def cmd_benchmark(args):
+    from . import evaluate
+    cfg, layout, _ = _load(args)
+    evaluate.benchmark(cfg, layout, threads=args.threads,
+                       out_dir=args.out_dir)
+    return 0
+
+
+def cmd_setup_pc(args):
+    from .setup_env import setup_pc  # lazy: heavy/remote-machine only
+    return setup_pc(args.base, execute=args.execute)
+
+
+def cmd_doctor(args):
+    """Environment check; never prints secret values."""
+    checks = []
+
+    def check(name, ok, hint=""):
+        checks.append((name, bool(ok), hint))
+        print(f"{'ok  ' if ok else 'FAIL'} {name}"
+              + (f" -- {hint}" if hint and not ok else ""))
+
+    check(f"python {sys.version.split()[0]}", sys.version_info >= (3, 10),
+          "need Python >= 3.10")
+    for tool in ("ffmpeg", "ffprobe", "git", "ssh", "scp"):
+        check(tool, shutil.which(tool), f"install {tool} and put on PATH")
+    for mod in ("numpy", "scipy"):
+        try:
+            __import__(mod)
+            check(f"python module {mod}", True)
+        except ImportError:
+            check(f"python module {mod}", False, "pip install -r requirements.txt")
+    for mod in ("librosa", "torch"):
+        try:
+            __import__(mod)
+            check(f"optional module {mod}", True)
+        except ImportError:
+            print(f"warn optional module {mod} missing "
+                  f"(metrics F0 / generation need it)")
+    check("FISH_REFERENCE_ID set (value hidden)",
+          bool(os.environ.get("FISH_REFERENCE_ID")),
+          "only needed for sori capture; set in environment, never commit")
+    if args.character:
+        try:
+            cfg, layout = load_character(args.character)
+            check(f"character {args.character} config valid", True)
+            gdir = Path(cfg["paths"]["gptsovits_dir"]).expanduser()
+            check("paths.gptsovits_dir exists", gdir.is_dir(),
+                  f"edit character.yaml: {gdir}")
+            for lang in cfg["languages"]:
+                ref = layout.resolve(cfg["references"][lang]["path"])
+                check(f"reference {lang} exists", ref.is_file(), str(ref))
+            host = cfg["hosts"]["train"]
+            if host["kind"] == "ssh":
+                check("hosts.train.host set", bool(host.get("host")),
+                      "set SSH alias/hostname in character.yaml (local only)")
+        except SoriError as e:
+            check(f"character {args.character} config valid", False, str(e))
+    failed = [c for c in checks if not c[1]
+              and "FISH_REFERENCE_ID" not in c[0]]
+    print("doctor:", "all required checks passed" if not failed
+          else f"{len(failed)} required check(s) failed")
+    return 1 if failed else 0
+
+
+def cmd_status(args):
+    names = [args.character] if args.character else list_characters()
+    if not names:
+        print("no characters yet; run: sori init-character <name>")
+        return 0
+    active = _registry().get("active")
+    for name in names:
+        layout = Layout(character_dir(name))
+        s = State(layout).summary()
+        mark = " (active)" if name == active else ""
+        print(f"{name}{mark}: stage={s['stage'] or 'none'} "
+              f"done={','.join(s['done']) or '-'} next: {s['next']}")
+    return 0
+
+
+# ------------------------------------------------------------------ parser
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="sori",
+        description="Automated local voice-clone training. Flow: "
+                    "init-character -> capture/import -> preprocess -> "
+                    "train -> sweep -> audition -> approve -> generate")
+    ap.add_argument("--version", action="version",
+                    version=f"sori {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def char(p, required=True):
+        p.add_argument("--character", required=required)
+        p.add_argument("--force", action="store_true",
+                       help="override stage-order check (recorded)")
+
+    p = sub.add_parser("init-character", help="create character folder + config")
+    p.add_argument("name")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_init_character)
+
+    p = sub.add_parser("capture", help="Fish TTS dataset from sentence list")
+    char(p)
+    p.add_argument("--sentences", help="default characters/<name>/sentences.txt")
+    p.add_argument("--model", help="default from config capture.model")
+    p.add_argument("--start-index", type=int, default=1)
+    p.add_argument("--parallel", type=int)
+    p.add_argument("--only", type=int, help="generate one clip (test)")
+    p.set_defaults(fn=cmd_capture)
+
+    p = sub.add_parser("import", help="import supplied recordings/video")
+    char(p)
+    p.add_argument("--input", required=True,
+                   help="local media file or URL supplied by the user")
+    p.add_argument("--language", required=True)
+    p.add_argument("--start-index", type=int, default=1001)
+    p.add_argument("--vocal-isolation-cmd",
+                   help="command template with {input} {output}")
+    p.add_argument("--transcribe-cmd",
+                   help="command template with {input}, transcript on stdout")
+    p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("preprocess", help="silence-trim derived dataset")
+    char(p)
+    p.add_argument("--list", help="train list (default data/raw/train.list)")
+    p.set_defaults(fn=cmd_preprocess)
+
+    p = sub.add_parser("train", help="GPT-SoVITS fine-tune (dry-run default)")
+    char(p)
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--skip-sync", action="store_true",
+                   help="remote: code/data already on PC")
+    p.add_argument("stages", nargs="*",
+                   help="subset of prepare preprocess s2 s1 audition")
+    p.set_defaults(fn=cmd_train)
+
+    p = sub.add_parser("sweep", help="parameter grid + metrics + Pareto")
+    char(p)
+    p.add_argument("--s1", nargs="+", required=True)
+    p.add_argument("--s2", nargs="+", required=True)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--temperatures", nargs="+", type=float,
+                   default=[0.6, 0.8, 1.0])
+    p.add_argument("--top-k", nargs="+", type=int, default=[5, 15])
+    p.add_argument("--seeds", nargs="+", type=int, default=[42, 123])
+    p.set_defaults(fn=cmd_sweep)
+
+    p = sub.add_parser("audition", help="fixed-sentence renders + metrics")
+    char(p)
+    p.add_argument("--label", required=True)
+    p.add_argument("--s1", required=True)
+    p.add_argument("--s2", required=True)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--temperature", type=float)
+    p.add_argument("--top-k", type=int)
+    p.add_argument("--seed", type=int)
+    p.set_defaults(fn=cmd_audition)
+
+    p = sub.add_parser("approve", help="approve by ear; set active character")
+    char(p)
+    p.add_argument("--note", default="")
+    p.set_defaults(fn=cmd_approve)
+
+    p = sub.add_parser("generate", help="daily local generation")
+    p.add_argument("--character", help="default: active character")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--language", default="ko")
+    p.add_argument("--text")
+    p.add_argument("--output", default="out.wav")
+    p.add_argument("--device")
+    p.add_argument("--force", action="store_true",
+                   help="generate before approval (recorded nowhere; "
+                        "audition use)")
+    p.set_defaults(fn=cmd_generate)
+
+    p = sub.add_parser("score", help="score WAVs vs originals -> JSON")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--manifest")
+    p.add_argument("--sv-ckpt")
+    p.add_argument("--out", default="scores.json")
+    p.set_defaults(fn=cmd_score)
+
+    p = sub.add_parser("backup", help="checksum backup create/verify")
+    bsub = p.add_subparsers(dest="action", required=True)
+    c = bsub.add_parser("create")
+    c.add_argument("--src", required=True)
+    c.add_argument("--dst", required=True)
+    v = bsub.add_parser("verify")
+    v.add_argument("--dir", required=True)
+    p.set_defaults(fn=cmd_backup)
+
+    p = sub.add_parser("benchmark", help="CPU generation benchmark")
+    char(p)
+    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--out-dir", default="benchmark-out")
+    p.set_defaults(fn=cmd_benchmark)
+
+    p = sub.add_parser("setup-pc", help="training PC environment (dry-run)")
+    p.add_argument("--base", required=True)
+    p.add_argument("--execute", action="store_true")
+    p.set_defaults(fn=cmd_setup_pc)
+
+    p = sub.add_parser("doctor", help="environment/config check")
+    p.add_argument("--character")
+    p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("status", help="stage + next step per character")
+    p.add_argument("--character")
+    p.set_defaults(fn=cmd_status)
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if getattr(args, "command", None) == "generate" and not args.list \
+            and not args.text:
+        print("error: --text required (or --list)", file=sys.stderr)
+        return 2
+    try:
+        return args.fn(args)
+    except SoriError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

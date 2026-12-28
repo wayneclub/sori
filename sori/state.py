@@ -1,0 +1,115 @@
+"""Explicit stage state machine, one state.json per character.
+
+    dataset -> preprocessed -> trained -> swept -> auditioned -> approved
+
+Each transition records stage, timestamp, inputs hash and outputs.
+Commands check prerequisites and refuse out-of-order runs with a
+message naming the missing stage and the command that produces it;
+--force overrides (recorded as forced). Re-running an earlier stage
+invalidates later stages (they are dropped, with a note), because
+their inputs changed.
+"""
+import hashlib
+import json
+import time
+from pathlib import Path
+
+from .errors import StateError
+
+STAGES = ["dataset", "preprocessed", "trained", "swept", "auditioned",
+          "approved"]
+
+# command -> stage it produces / stage it requires first
+COMMAND_STAGE = {
+    "capture": ("dataset", None),
+    "import": ("dataset", None),
+    "preprocess": ("preprocessed", "dataset"),
+    "train": ("trained", "preprocessed"),
+    "sweep": ("swept", "trained"),
+    "audition": ("auditioned", "trained"),
+    "approve": ("approved", "auditioned"),
+    "generate": (None, "approved"),
+}
+NEXT_COMMAND = {
+    None: "sori capture / sori import (build the dataset)",
+    "dataset": "sori preprocess",
+    "preprocessed": "sori train",
+    "trained": "sori sweep, then sori audition",
+    "swept": "sori audition",
+    "auditioned": "listen, then sori approve (your ear decides)",
+    "approved": "sori generate",
+}
+
+
+def hash_inputs(paths):
+    """SHA256 over file contents (missing files hash as their name)."""
+    h = hashlib.sha256()
+    for p in paths:
+        p = Path(p)
+        h.update(str(p).encode())
+        if p.is_file():
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+class State:
+    def __init__(self, layout):
+        self.layout = layout
+        self.path = layout.state
+        self.data = {"character": layout.root.name, "stages": {}}
+        if self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and "stages" in loaded:
+                    self.data = loaded
+            except (ValueError, OSError):
+                pass  # corrupt state: start fresh, commands re-verify
+
+    @property
+    def current(self):
+        done = [s for s in STAGES if s in self.data["stages"]]
+        return done[-1] if done else None
+
+    def has(self, stage):
+        return stage in self.data["stages"]
+
+    def require(self, command, force=False):
+        """Refuse out-of-order commands unless --force."""
+        _, needed = COMMAND_STAGE[command]
+        if needed and not self.has(needed) and not force:
+            raise StateError(
+                f"cannot run '{command}': stage '{needed}' is not done "
+                f"for {self.data['character']} (current: "
+                f"{self.current or 'nothing yet'}). Next step: "
+                f"{NEXT_COMMAND[self.current]}. "
+                f"Use --force only if you know the inputs are ready.")
+        return bool(needed and not self.has(needed))
+
+    def record(self, stage, inputs=(), outputs=(), forced=False, note=""):
+        idx = STAGES.index(stage)
+        dropped = [s for s in STAGES[idx + 1:] if s in self.data["stages"]]
+        for s in dropped:
+            del self.data["stages"][s]
+        self.data["stages"][stage] = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "inputs_sha256": hash_inputs(inputs) if inputs else None,
+            "outputs": [str(o) for o in outputs],
+            "forced": forced,
+            "note": note or (f"invalidated later stages: {dropped}"
+                             if dropped else ""),
+        }
+        self.save()
+        return dropped
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    def summary(self):
+        cur = self.current
+        return {"character": self.data["character"], "stage": cur,
+                "done": [s for s in STAGES if self.has(s)],
+                "next": NEXT_COMMAND[cur]}

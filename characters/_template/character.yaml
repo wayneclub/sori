@@ -1,0 +1,73 @@
+# sori character config. No secrets here: API keys and voice
+# reference IDs come from the environment at runtime.
+# Real host/path values stay in this local folder (gitignored).
+name: mycharacter
+languages: [ko, zh]
+paths:
+  gptsovits_dir: /path/to/GPT-SoVITS
+  fish_helper: ""
+hosts:
+  train:
+    kind: local
+    host: ""
+    user: ""
+    remote_dir: "C:/Users/YOU/voice-clone-train"
+    ssh_options: ""
+    venv_python: venv/Scripts/python.exe
+references:
+  ko:
+    path: refs/ref-ko.wav
+    text: exact sentence spoken in ref-ko.wav
+  zh:
+    path: refs/ref-zh.wav
+    text: exact sentence spoken in ref-zh.wav
+training:
+  base_model: v2ProPlus
+  s2_epochs: 6
+  s1_epochs: 15
+  batch_size: 2
+  s2_checkpoints: [2, 4, 6]
+  s1_checkpoints: [5, 10, 15]
+  exp_name: ""
+preprocess:
+  head_s: 0.05
+  tail_s: 0.1
+  internal_cap_s: 0.35
+  target_voiced_rms_db: -20.0
+generation:
+  s1_weights: weights/character-e5.ckpt
+  s2_weights: weights/character_e6.pth
+  temperature: 0.8
+  top_k: 15
+  top_p: 1.0
+  seed: 123
+  repetition_penalty: 1.35
+  text_split_method: cut5
+  modes:
+    ko: clause
+    zh: whole
+  clause_pause_s: 0.3
+  device: cpu
+audition:
+  sentences:
+    ko: fixed Korean audition sentence
+    zh: fixed Chinese audition sentence
+  originals:
+    ko: audition/ko-original.wav
+    zh: audition/zh-original.wav
+  heldout:
+    ko: []
+  combos:
+    A: [15, 6]
+    B: [15, 4]
+    C: [10, 4]
+metrics:
+  cosine_min: 0.89
+  heldout_cosine_avg_min: 0.9
+  f0_error_pct_max: 5.0
+  articulation_error_pct_max: 5.0
+  silence_ratio_delta_max: 0.05
+capture:
+  model: s3-pro-free
+  parallel: 3
+  speed: 1.0
