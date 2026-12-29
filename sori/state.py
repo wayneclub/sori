@@ -60,10 +60,16 @@ class State:
         if self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and "stages" in loaded:
-                    self.data = loaded
             except (ValueError, OSError):
-                pass  # corrupt state: start fresh, commands re-verify
+                loaded = None  # corrupt state: start fresh, re-verify
+            if isinstance(loaded, dict) \
+                    and isinstance(loaded.get("stages"), dict):
+                # keep only known stages with mapping values; a hand-
+                # edited or corrupt state.json must not crash commands
+                stages = {k: v for k, v in loaded["stages"].items()
+                          if k in STAGES and isinstance(v, dict)}
+                self.data = {"character": layout.root.name,
+                             "stages": stages}
 
     @property
     def current(self):

@@ -101,7 +101,10 @@ def test_config_yaml_subset_roundtrip():
     assert data["languages"] == ["ko", "zh"]
     assert data["hosts"]["train"]["kind"] == "local"
     assert data["audition"]["combos"]["A"] == [15, 6]
-    assert validate({**DEFAULTS, "name": "demo"}) == []
+    cfg = {**DEFAULTS, "name": "demo"}
+    cfg["references"] = {k: {**v, "text": "spoken"}
+                         for k, v in DEFAULTS["references"].items()}
+    assert validate(cfg) == []
 
 
 def test_legacy_config_still_loads():
@@ -329,6 +332,103 @@ def test_status_metrics_summary():
             encoding="utf-8")
         summary = _metrics_summary(layout)
         assert "cos=0.900" in summary and "+13.0%" in summary
+
+
+def test_config_validate_bad_types_never_crashes():
+    import copy
+    base = copy.deepcopy(DEFAULTS)
+    base["name"] = "demo"
+    for ref in base["references"].values():
+        ref["text"] = "spoken"
+    bad = [
+        ("generation", "temperature", "hot"),
+        ("generation", "temperature", True),
+        ("generation", "top_p", 99),
+        ("generation", "top_k", True),
+        ("generation", "seed", "x"),
+        ("generation", "clause_pause_s", -1),
+        ("generation", "device", "gpu"),
+        ("training", "s1_epochs", True),
+        ("training", "s1_checkpoints", [99]),
+        ("training", "s1_checkpoints", [15, 5, 5]),
+        ("capture", "parallel", 0),
+        ("capture", "speed", -1),
+        ("metrics", "cosine_min", 2),
+    ]
+    for section, key, value in bad:
+        cfg = copy.deepcopy(base)
+        cfg[section][key] = value
+        problems = validate(cfg)  # must not raise
+        assert problems, (section, key, value)
+    cfg = copy.deepcopy(base)
+    cfg["languages"] = ["ko", "ko"]
+    assert any("duplicates" in p for p in validate(cfg))
+    cfg = copy.deepcopy(base)
+    cfg["audition"]["heldout"] = {"ko": "one sentence"}
+    assert any("heldout" in p for p in validate(cfg))
+    cfg = copy.deepcopy(base)
+    cfg["audition"]["combos"] = {"A": "x"}
+    assert any("combos" in p for p in validate(cfg))
+
+
+def test_yaml_inline_quoted_commas_and_escapes():
+    assert parse_yaml('a: [1, "x,y"]') == {"a": [1, "x,y"]}
+    from sori.config import dump_yaml
+    data = {"text": 'say "hi": ok \\ path'}
+    assert parse_yaml("\n".join(dump_yaml(data))) == data
+
+
+def test_state_corrupt_file_sanitized():
+    for payload in ({"stages": []}, {"stages": "dataset"},
+                    {"stages": {}}, {"character": "x",
+                                      "stages": {"bogus": {},
+                                                 "dataset": "yes"}}):
+        with tempfile.TemporaryDirectory() as td:
+            layout = Layout(Path(td) / "demo")
+            layout.root.mkdir(parents=True)
+            layout.state.write_text(json.dumps(payload), encoding="utf-8")
+            st = State(layout)  # must not raise
+            assert st.current is None
+            assert st.summary()["character"] == "demo"
+
+
+def test_status_unknown_character_errors():
+    assert main(["status", "--character",
+                 "no-such-character-xyz"]) == 2
+
+
+def test_resident_shutdown_and_traceback():
+    import threading
+    import time
+    from sori.resident import request, serve, stop_server
+
+    def boom(req):
+        raise RuntimeError("kaboom")
+
+    port = 18798
+    t = threading.Thread(
+        target=serve, kwargs={"port": port, "idle_timeout_s": 0,
+                              "handler": boom}, daemon=True)
+    t.start()
+    for _ in range(50):
+        try:
+            if request({"ping": True}, port=port, timeout=1).get("pong"):
+                break
+        except OSError:
+            time.sleep(0.1)
+    resp = request({"text": "x"}, port=port)
+    assert resp["ok"] is False and "kaboom" in resp["error"]
+    assert "RuntimeError" in resp["traceback"]
+    assert stop_server(port=port) is True
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert stop_server(port=port) is False  # already gone
+
+
+def test_benchmark_peak_rss_platform_safe():
+    from sori.evaluate import _peak_rss_gb
+    v = _peak_rss_gb()  # must not raise on any platform
+    assert v is None or v > 0
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

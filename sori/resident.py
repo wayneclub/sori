@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 from .errors import SoriError
@@ -73,6 +74,11 @@ def _handle(engine, req):
     from .config import load_character
     from .evaluate import _save_output
     from .state import State
+    if not isinstance(req, dict):
+        raise SoriError(f"request must be a JSON object, got {req!r}")
+    for field in ("character", "text", "output"):
+        if not req.get(field):
+            raise SoriError(f"request missing required field {field!r}")
     cfg, layout = load_character(req["character"])
     State(layout).require("generate", force=bool(req.get("force")))
     sr, y, stats = engine.generate(cfg, layout, req["text"],
@@ -108,22 +114,37 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
                     print("idle timeout; exiting", flush=True)
                     return 0
                 continue
-            last = time.time()
             with conn:
-                data = b""
-                while not data.endswith(b"\n"):
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    data += chunk
                 try:
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                        if len(data) > 1_000_000:  # capped JSON line
+                            raise SoriError("request too large (>1 MB)")
                     req = json.loads(data.decode("utf-8"))
-                    resp = ({"ok": True, "pong": True}
-                            if req.get("ping") else handler(req))
+                    if not isinstance(req, dict):
+                        raise SoriError("request must be a JSON object")
+                    if req.get("ping"):
+                        resp = {"ok": True, "pong": True}
+                        # ping does not reset the idle timer
+                    elif req.get("shutdown"):
+                        conn.sendall(b'{"ok": true, "shutdown": true}\n')
+                        print("shutdown requested; exiting", flush=True)
+                        return 0
+                    else:
+                        last = time.time()
+                        resp = handler(req)
+                        last = time.time()
                 except Exception as e:  # report, keep serving
-                    resp = {"ok": False, "error": str(e)}
+                    tb = traceback.format_exc(limit=5)
+                    print(tb, flush=True)
+                    resp = {"ok": False,
+                            "error": f"{type(e).__name__}: {e}",
+                            "traceback": tb[-2000:]}
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
-            last = time.time()
     finally:
         srv.close()
 
@@ -151,14 +172,19 @@ def ensure_server(port=DEFAULT_PORT,
         pass
     kwargs = {}
     if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        # DETACHED_PROCESS so the server survives the launching
+        # console/SSH session ending (CREATE_NEW_PROCESS_GROUP alone
+        # was killed with the session on the training PC)
+        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS
+                                   | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
     subprocess.Popen(
         [sys.executable, "-m", "sori", "serve", "--port", str(port),
          "--idle-timeout", str(idle_timeout_s)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=str(Path.cwd()), **kwargs)
+        stdin=subprocess.DEVNULL,
+        cwd=str(Path(__file__).resolve().parent.parent), **kwargs)
     deadline = time.time() + wait_s
     while time.time() < deadline:
         try:
@@ -168,3 +194,12 @@ def ensure_server(port=DEFAULT_PORT,
             time.sleep(0.3)
     raise SoriError(f"resident server did not start on port {port}; "
                     f"run `sori serve --port {port}` to see the error")
+
+
+def stop_server(port=DEFAULT_PORT):
+    """Ask a running resident server to exit. True if it answered."""
+    try:
+        return bool(request({"shutdown": True}, port=port,
+                            timeout=5).get("shutdown"))
+    except OSError:
+        return False

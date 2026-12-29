@@ -161,12 +161,35 @@ def _strip_comment(line):
     return line
 
 
+def _split_inline(inner):
+    parts, buf, quote = [], [], None
+    for ch in inner:
+        if quote:
+            buf.append(ch)
+            if ch == quote and (len(buf) < 2 or buf[-2] != "\\"):
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
 def _scalar(v):
     if v.startswith("[") and v.endswith("]"):
         inner = v[1:-1].strip()
-        return [_scalar(x.strip()) for x in inner.split(",")] if inner else []
+        return [_scalar(x.strip()) for x in _split_inline(inner)] if inner else []
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-        return v[1:-1]
+        body = v[1:-1]
+        if v[0] == '"':
+            body = body.replace('\\"', '"').replace("\\\\", "\\")
+        return body
     if v.lower() in ("true", "false"):
         return v.lower() == "true"
     if v.lower() in ("null", "~", "none"):
@@ -202,7 +225,7 @@ def _fmt_scalar(v):
     if v is None:
         return ""
     if isinstance(v, str) and (v == "" or any(c in v for c in ":#[]{}'\"")):
-        return '"' + v.replace('"', '\\"') + '"'
+        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return str(v)
 
 
@@ -227,6 +250,8 @@ def _merge(defaults, user, path=""):
             elif set(defaults[key]) and all(
                     isinstance(v, (str, list)) for v in defaults[key].values()) \
                     and key in ("sentences", "originals", "heldout", "modes"):
+                if not isinstance(val, dict):
+                    raise ConfigError(f"{dotted} must be a mapping, got {val!r}")
                 out[key] = {**defaults[key], **val}
             else:
                 out[key] = _merge(defaults[key], val, dotted)
@@ -235,52 +260,131 @@ def _merge(defaults, user, path=""):
     return out
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def validate(cfg):
-    """Return list of human-readable problems (empty = valid)."""
+    """Return list of human-readable problems (empty = valid).
+
+    Never raises on bad types: every field is type-checked so a typo
+    in character.yaml produces a readable message, not a traceback.
+    """
     p = []
-    if not cfg.get("name"):
+    if not cfg.get("name") or not isinstance(cfg.get("name"), str):
         p.append("name is required (character folder name)")
     langs = cfg.get("languages")
     if not isinstance(langs, list) or not langs \
             or not all(isinstance(x, str) and x for x in langs):
         p.append("languages must be a non-empty list, e.g. [ko, zh]")
         langs = []
+    if len(set(langs)) != len(langs):
+        p.append(f"languages has duplicates: {langs}")
+    refs = cfg.get("references") or {}
     for lang in langs:
-        ref = cfg.get("references", {}).get(lang)
-        if not ref or not ref.get("path"):
+        ref = refs.get(lang) if isinstance(refs, dict) else None
+        if not isinstance(ref, dict) or not ref.get("path"):
             p.append(f"references.{lang}.path is required "
                      f"(clean 5-10 s reference clip for {lang})")
-    host = cfg["hosts"]["train"]
+        elif not ref.get("text"):
+            p.append(f"references.{lang}.text is required "
+                     f"(exact sentence spoken in the reference clip)")
+    host = (cfg.get("hosts") or {}).get("train") or {}
     if host.get("kind") not in ("local", "ssh"):
         p.append("hosts.train.kind must be 'local' or 'ssh'")
     if host.get("kind") == "ssh" and not host.get("host"):
         p.append("hosts.train.host is required when kind is 'ssh' "
                  "(SSH alias/hostname you control; stays local)")
-    t = cfg["training"]
+    t = cfg.get("training") or {}
     for k in ("s2_epochs", "s1_epochs", "batch_size"):
-        if not isinstance(t.get(k), int) or t[k] <= 0:
+        if not _is_int(t.get(k)) or t[k] <= 0:
             p.append(f"training.{k} must be a positive integer, got {t.get(k)!r}")
-    for k in ("s2_checkpoints", "s1_checkpoints"):
+    for k, ep in (("s2_checkpoints", "s2_epochs"),
+                  ("s1_checkpoints", "s1_epochs")):
         v = t.get(k)
         if not isinstance(v, list) or not v \
-                or not all(isinstance(x, int) and x > 0 for x in v):
+                or not all(_is_int(x) and x > 0 for x in v):
             p.append(f"training.{k} must be a list of positive epochs, got {v!r}")
-    g = cfg["generation"]
+        else:
+            if v != sorted(set(v)):
+                p.append(f"training.{k} must be sorted without duplicates, got {v}")
+            if _is_int(t.get(ep)) and max(v) > t[ep]:
+                p.append(f"training.{k} max {max(v)} exceeds training.{ep} "
+                         f"{t[ep]} (checkpoint would never be written)")
+    g = cfg.get("generation") or {}
     if g.get("text_split_method") != "cut5":
         p.append("generation.text_split_method must be 'cut5' "
                  "(cut1 compresses pauses; see docs/LESSONS.md)")
-    for lang, mode in g.get("modes", {}).items():
-        if mode not in ("clause", "whole"):
-            p.append(f"generation.modes.{lang} must be 'clause' or 'whole', "
-                     f"got {mode!r}")
-    if not (0 < float(g.get("temperature", 0)) <= 2):
-        p.append("generation.temperature must be in (0, 2]")
-    if not isinstance(g.get("top_k"), int) or g["top_k"] <= 0:
-        p.append("generation.top_k must be a positive integer")
-    pp = cfg["preprocess"]
+    modes = g.get("modes") or {}
+    if not isinstance(modes, dict):
+        p.append(f"generation.modes must be a mapping, got {modes!r}")
+    else:
+        for lang, mode in modes.items():
+            if mode not in ("clause", "whole"):
+                p.append(f"generation.modes.{lang} must be 'clause' or "
+                         f"'whole', got {mode!r}")
+    if not _is_num(g.get("temperature")) or not (0 < g["temperature"] <= 2):
+        p.append(f"generation.temperature must be a number in (0, 2], "
+                 f"got {g.get('temperature')!r}")
+    if not _is_num(g.get("top_p")) or not (0 < g["top_p"] <= 1):
+        p.append(f"generation.top_p must be a number in (0, 1], "
+                 f"got {g.get('top_p')!r}")
+    if not _is_int(g.get("top_k")) or g["top_k"] <= 0:
+        p.append(f"generation.top_k must be a positive integer, "
+                 f"got {g.get('top_k')!r}")
+    if not _is_int(g.get("seed")) or g["seed"] < 0:
+        p.append(f"generation.seed must be a non-negative integer, "
+                 f"got {g.get('seed')!r}")
+    if not _is_num(g.get("repetition_penalty")) \
+            or g["repetition_penalty"] <= 0:
+        p.append("generation.repetition_penalty must be a positive number")
+    if not _is_num(g.get("clause_pause_s")) or g["clause_pause_s"] < 0:
+        p.append("generation.clause_pause_s must be a non-negative number")
+    if g.get("device") not in ("cpu", "cuda"):
+        p.append(f"generation.device must be 'cpu' or 'cuda', "
+                 f"got {g.get('device')!r}")
+    pp = cfg.get("preprocess") or {}
     for k in ("head_s", "tail_s", "internal_cap_s"):
-        if not isinstance(pp.get(k), (int, float)) or pp[k] < 0:
-            p.append(f"preprocess.{k} must be a non-negative number")
+        if not _is_num(pp.get(k)) or pp[k] < 0:
+            p.append(f"preprocess.{k} must be a non-negative number, "
+                     f"got {pp.get(k)!r}")
+    if not _is_num(pp.get("target_voiced_rms_db")) \
+            or not (-60 <= pp["target_voiced_rms_db"] <= 0):
+        p.append("preprocess.target_voiced_rms_db must be in [-60, 0]")
+    cap = cfg.get("capture") or {}
+    if not _is_int(cap.get("parallel")) or not (1 <= cap["parallel"] <= 16):
+        p.append(f"capture.parallel must be an integer in [1, 16], "
+                 f"got {cap.get('parallel')!r}")
+    if not _is_num(cap.get("speed")) or not (0.5 <= cap["speed"] <= 2.0):
+        p.append(f"capture.speed must be a number in [0.5, 2.0], "
+                 f"got {cap.get('speed')!r}")
+    m = cfg.get("metrics") or {}
+    for k in ("cosine_min", "heldout_cosine_avg_min"):
+        if not _is_num(m.get(k)) or not (-1 <= m[k] <= 1):
+            p.append(f"metrics.{k} must be a number in [-1, 1], got {m.get(k)!r}")
+    for k in ("f0_error_pct_max", "articulation_error_pct_max",
+              "silence_ratio_delta_max"):
+        if not _is_num(m.get(k)) or m[k] < 0:
+            p.append(f"metrics.{k} must be a non-negative number, got {m.get(k)!r}")
+    aud = cfg.get("audition") or {}
+    held = aud.get("heldout") or {}
+    if isinstance(held, dict):
+        for lang, v in held.items():
+            if not isinstance(v, list) \
+                    or not all(isinstance(x, str) for x in v):
+                p.append(f"audition.heldout.{lang} must be a list of "
+                         f"sentences, got {v!r}")
+    combos = aud.get("combos") or {}
+    if isinstance(combos, dict):
+        for name, v in combos.items():
+            if not isinstance(v, list) or len(v) != 2 \
+                    or not all(_is_int(x) and x > 0 for x in v):
+                p.append(f"audition.combos.{name} must be "
+                         f"[s1_epoch, s2_epoch], got {v!r}")
     return p
 
 

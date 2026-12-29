@@ -178,11 +178,15 @@ def cmd_generate(args):
         from .resident import ensure_server, request
         ensure_server(port=args.port, idle_timeout_s=args.idle_timeout)
         resp = request({"character": name, "text": args.text,
-                        "language": args.language, "output": args.output,
+                        "language": args.language,
+                        # absolute: relative would resolve in server cwd
+                        "output": str(Path(args.output).resolve()),
                         "device": args.device, "force": args.force},
                        port=args.port)
         if not resp.get("ok"):
-            raise SoriError(f"resident server: {resp.get('error')}")
+            raise SoriError(f"resident server: {resp.get('error')}"
+                            + (f"\n{resp['traceback']}"
+                               if resp.get("traceback") else ""))
         print(f"wrote {resp['output']} {resp['duration_s']}s "
               f"(load {resp['load_s']}s gen {resp['gen_s']}s"
               f"{', model already resident' if resp['resident'] else ''})")
@@ -195,7 +199,11 @@ def cmd_generate(args):
 
 
 def cmd_serve(args):
-    from .resident import serve
+    from .resident import serve, stop_server
+    if args.stop:
+        print("resident server stopped" if stop_server(port=args.port)
+              else "no resident server answering on that port")
+        return 0
     return serve(port=args.port, idle_timeout_s=args.idle_timeout)
 
 
@@ -217,7 +225,8 @@ def cmd_benchmark(args):
     from . import evaluate
     cfg, layout, _ = _load(args)
     evaluate.benchmark(cfg, layout, threads=args.threads,
-                       out_dir=args.out_dir, resident=args.resident)
+                       out_dir=args.out_dir, resident=args.resident,
+                       device=args.device)
     return 0
 
 
@@ -285,9 +294,11 @@ def cmd_doctor(args):
         check("nvidia-smi", True)
     else:
         print("warn nvidia-smi not on PATH (no NVIDIA driver tools here)")
-    check("FISH_REFERENCE_ID set (value hidden)",
-          bool(os.environ.get("FISH_REFERENCE_ID")),
-          "only needed for sori capture; set in environment, never commit")
+    if os.environ.get("FISH_REFERENCE_ID"):
+        check("FISH_REFERENCE_ID set (value hidden)", True)
+    else:
+        print("warn FISH_REFERENCE_ID not set (only needed for "
+              "sori capture; set in environment, never commit)")
     if args.character:
         try:
             cfg, layout = load_character(args.character)
@@ -316,8 +327,7 @@ def cmd_doctor(args):
                       "set SSH alias/hostname in character.yaml (local only)")
         except SoriError as e:
             check(f"character {args.character} config valid", False, str(e))
-    failed = [c for c in checks if not c[1]
-              and "FISH_REFERENCE_ID" not in c[0]]
+    failed = [c for c in checks if not c[1]]
     print("doctor:", "all required checks passed" if not failed
           else f"{len(failed)} required check(s) failed")
     return 1 if failed else 0
@@ -334,21 +344,26 @@ def _metrics_summary(layout):
         try:
             data = json.loads(sweep.read_text(encoding="utf-8"))
             rows = [r for r in data.get("rows", [])
-                    if r.get("cosine") is not None]
+                    if isinstance(r, dict)
+                    and isinstance(r.get("cosine"), (int, float))]
             if rows:
                 best = max(rows, key=lambda r: r["cosine"])
-                bits.append(f"sweep best cos={best['cosine']:.3f} "
-                            f"artic={best['articulation_error_pct']:+.1f}% "
-                            f"({best['config']})")
-        except (ValueError, KeyError):
+                artic = best.get("articulation_error_pct")
+                artic_s = (f" artic={artic:+.1f}%"
+                           if isinstance(artic, (int, float)) else "")
+                bits.append(f"sweep best cos={best['cosine']:.3f}{artic_s} "
+                            f"({best.get('config', '?')})")
+        except (ValueError, KeyError, AttributeError, TypeError):
             pass
     for f in sorted(reports.glob("*-metrics.json")):
         try:
             table = json.loads(f.read_text(encoding="utf-8"))
         except ValueError:
             continue
+        if not isinstance(table, dict):
+            continue
         for lang, m in table.items():
-            cos = m.get("cosine_vs_original")
+            cos = m.get("cosine_vs_original") if isinstance(m, dict) else None
             if cos is not None:
                 bits.append(f"{f.stem} {lang} cos={cos:.3f}")
     return "; ".join(bits) or None
@@ -362,6 +377,10 @@ def cmd_status(args):
     active = _registry().get("active")
     for name in names:
         layout = Layout(character_dir(name))
+        if args.character and not layout.root.is_dir():
+            raise SoriError(
+                f"no character {name!r} at {layout.root}. "
+                f"Run: sori init-character {name}")
         s = State(layout).summary()
         mark = " (active)" if name == active else ""
         print(f"{name}{mark}: stage={s['stage'] or 'none'} "
@@ -482,6 +501,8 @@ def build_parser():
     p.add_argument("--port", type=int, default=18765)
     p.add_argument("--idle-timeout", type=int, default=900,
                    help="exit after N idle seconds (0=never)")
+    p.add_argument("--stop", action="store_true",
+                   help="ask the running resident server to exit")
     p.set_defaults(fn=cmd_serve)
 
     p = sub.add_parser("score", help="score WAVs vs originals -> JSON")
@@ -500,13 +521,15 @@ def build_parser():
     v.add_argument("--dir", required=True)
     p.set_defaults(fn=cmd_backup)
 
-    p = sub.add_parser("benchmark", help="CPU generation benchmark")
+    p = sub.add_parser("benchmark", help="generation benchmark")
     char(p)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--out-dir", default="benchmark-out")
     p.add_argument("--resident", action="store_true",
                    help="render twice via resident engine; second call "
                         "shows reload cost saved")
+    p.add_argument("--device", choices=["cpu", "cuda"],
+                   help="default: character config generation.device")
     p.set_defaults(fn=cmd_benchmark)
 
     p = sub.add_parser("setup-pc", help="training PC environment (dry-run)")

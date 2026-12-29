@@ -20,9 +20,26 @@ CLAUSE_PAUSE_S = 0.30  # default; config generation.clause_pause_s
 def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
     import os
     import sys
+    gptsovits_dir = Path(gptsovits_dir)
     sys.path.insert(0, str(gptsovits_dir))
-    sys.path.insert(0, str(Path(gptsovits_dir) / "GPT_SoVITS"))
-    from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
+    sys.path.insert(0, str(gptsovits_dir / "GPT_SoVITS"))
+    # Upstream sv.py builds sys.path from os.getcwd() at import time
+    # (GPT_SoVITS/eres2net) and resolves pretrained paths relative to
+    # cwd, so import AND construction must run inside the checkout.
+    # chdir only around construction (the old code) fails with
+    # ModuleNotFoundError: ERes2NetV2 from any other cwd.
+    cwd = os.getcwd()
+    os.chdir(gptsovits_dir)
+    try:
+        from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
+        return _build_tts(TTS, TTS_Config, gptsovits_dir,
+                          s1_weights, s2_weights, device)
+    finally:
+        os.chdir(cwd)
+
+
+def _build_tts(TTS, TTS_Config, gptsovits_dir, s1_weights, s2_weights,
+               device):
     cfg = TTS_Config({"custom": {
         "device": device, "is_half": device == "cuda",
         "version": "v2ProPlus",
@@ -35,14 +52,7 @@ def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
                                    / "pretrained_models"
                                    / "chinese-hubert-base"),
     }})
-    # Upstream resolves some pretrained paths relative to cwd;
-    # load from inside the GPT-SoVITS checkout, then restore.
-    cwd = os.getcwd()
-    try:
-        os.chdir(gptsovits_dir)
-        return TTS(cfg)
-    finally:
-        os.chdir(cwd)
+    return TTS(cfg)
 
 
 def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,

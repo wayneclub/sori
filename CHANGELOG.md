@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.3.1 — 2026-12-28
+
+Defect fixes from a full audit + real-PC benchmark attempt.
+Docs/comments/help are English-only from here (example sentences in
+characters/_template stay ko/zh: they are data, not docs).
+
+- `load_tts` chdirs into the GPT-SoVITS checkout BEFORE importing
+  upstream: `sv.py` builds sys.path from cwd at import time, so
+  generate/resident failed with `ModuleNotFoundError: ERes2NetV2`
+  from any other cwd.
+- `sori benchmark` no longer crashes on Windows (`resource` is
+  Unix-only; peak RSS now optional) and takes `--device cpu|cuda`
+  (was hard-coded CPU). Measured on RTX 4060 Ti: cold generate
+  17.2 s wall for a 4.02 s clip; resident success-path split still
+  to re-measure (PC went offline mid-benchmark).
+- Resident: `{"shutdown":true}` + `sori serve --stop`; ping no
+  longer resets idle timer; errors return a traceback (was one
+  opaque line, server stderr was DEVNULL); request size capped at
+  1 MB; Windows spawn uses DETACHED_PROCESS so the server survives
+  the launching SSH/console session; client sends absolute output
+  path (relative resolved in server cwd).
+- Config validation never crashes on bad types (temperature/top_p/
+  seed/parallel/speed/metrics/checkpoints/device/modes/heldout/
+  combos all checked; bool is not an int; checkpoints must be
+  sorted, unique, within epochs; duplicate languages rejected;
+  reference text required).
+- YAML subset: inline lists split respecting quotes (`["x,y"]`);
+  quoted escapes round-trip.
+- Corrupt/hand-edited state.json is sanitized (unknown stages and
+  non-mapping values dropped) instead of crashing.
+- `sori status --character <unknown>` errors (was success with
+  stage=none). Doctor: missing FISH_REFERENCE_ID is a warning, not
+  a FAIL that still printed "all required checks passed".
+- Import never overwrites clips or lists from earlier imports
+  (index skips existing files; train list and transcripts.todo
+  append with dedupe).
+- Metrics summary tolerates malformed report JSON.
+- CI: GitHub Actions, Python 3.11/3.12, compileall + pytest +
+  CLI smoke.
+
 ## 0.3.0 — 2026-12-28
 
 - Removed deprecated wrappers: `pipeline/`, `tools/`, `setup/`,

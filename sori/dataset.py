@@ -238,8 +238,12 @@ def import_audio(cfg, layout, source, language, start_index=1001,
     segs = silence_segments(mono)
     print(f"{len(segs)} candidate segments")
     rows, todo = [], []
-    for i, (a, b) in enumerate(segs):
-        out = layout.raw_wav / f"clip_{start_index + i:03d}.wav"
+    idx = start_index
+    for a, b in segs:
+        while (layout.raw_wav / f"clip_{idx:03d}.wav").exists():
+            idx += 1  # never overwrite clips from an earlier import
+        out = layout.raw_wav / f"clip_{idx:03d}.wav"
+        idx += 1
         _run(["ffmpeg", "-y", "-v", "error", "-ss", str(a), "-to", str(b),
               "-i", str(mono), "-ar", str(SR), "-ac", "1",
               "-sample_fmt", "s16", str(out)])
@@ -258,10 +262,16 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         else:
             todo.append(f"{out}|{cfg['name']}|{language}|")
     if rows:
-        write_train_list(layout.import_list, rows)
+        existing = (read_train_list(layout.import_list)
+                    if layout.import_list.is_file() else [])
+        seen = {r[0] for r in existing}
+        write_train_list(layout.import_list,
+                         existing + [r for r in rows if r[0] not in seen])
     if todo:
-        layout.transcripts_todo.write_text("\n".join(todo) + "\n",
-                                           encoding="utf-8")
+        prior = (layout.transcripts_todo.read_text(encoding="utf-8")
+                 if layout.transcripts_todo.is_file() else "")
+        layout.transcripts_todo.write_text(
+            prior + "\n".join(todo) + "\n", encoding="utf-8")
         print(f"{len(todo)} clips need transcripts: "
               f"{layout.transcripts_todo} (fill exact text, screen by ear)")
     print(f"imported={len(rows)} pending_transcript={len(todo)}")

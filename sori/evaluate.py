@@ -175,19 +175,35 @@ def generate(cfg, layout, text, language, output, device=None):
     return [Path(output)]
 
 
+def _peak_rss_gb():
+    """Peak RSS in GB, or None where unavailable (Windows has no
+    resource module; ru_maxrss units also differ by platform)."""
+    try:
+        import resource
+        import sys
+        kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return kb / 1e6 if sys.platform == "darwin" else kb / 1e6
+    except Exception:
+        return None
+
+
 def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
-              resident=False):
-    """CPU generation benchmark: load time, RTF, peak RSS.
+              resident=False, device=None):
+    """Generation benchmark: load time, RTF, peak RSS (where known).
 
     With resident=True, renders each sentence twice through one
-    ResidentEngine to show the reload cost saved on the second call."""
-    import resource
+    ResidentEngine to show the reload cost saved on the second call.
+    device defaults to the character config (cpu unless set cuda)."""
     import time
 
     import torch
     from .tts import save_wav
-    torch.set_num_threads(threads)
-    rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+    device = device or cfg["generation"]["device"]
+    if device == "cpu":
+        torch.set_num_threads(threads)
+    rss = _peak_rss_gb
+    rss_s = lambda: (f" peak_rss {rss():.1f}GB" if rss() is not None
+                     else "")
     if resident:
         from .resident import ResidentEngine
         engine = ResidentEngine()
@@ -197,17 +213,17 @@ def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
                 continue
             for i in (1, 2):
                 sr, y, stats = engine.generate(cfg, layout, text, lang,
-                                               device="cpu")
+                                               device=device)
                 out = Path(out_dir) / f"benchmark-{lang}-resident{i}.wav"
                 save_wav(out, sr, y)
                 print(f"{lang} call{i}: load {stats['load_s']:.1f}s "
-                      f"gen {stats['gen_s']:.1f}s audio {len(y)/sr:.2f}s "
-                      f"peak_rss {rss():.1f}GB -> {out}")
+                      f"gen {stats['gen_s']:.1f}s audio {len(y)/sr:.2f}s"
+                      f"{rss_s()} -> {out}")
         return []
     g = cfg["generation"]
     t0 = time.time()
-    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"], "cpu")
-    print(f"load {time.time() - t0:.1f}s peak_rss {rss():.1f}GB")
+    tts = _load(cfg, layout, g["s1_weights"], g["s2_weights"], device)
+    print(f"load {time.time() - t0:.1f}s{rss_s()}")
     for lang in cfg["languages"]:
         text = cfg["audition"]["sentences"].get(lang, "")
         if not text:
@@ -217,6 +233,6 @@ def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
         dt, dur = time.time() - t0, len(y) / sr
         out = Path(out_dir) / f"benchmark-{lang}.wav"
         save_wav(out, sr, y)
-        print(f"{lang}: gen {dt:.1f}s audio {dur:.2f}s RTF {dt/dur:.1f} "
-              f"peak_rss {rss():.1f}GB -> {out}")
+        print(f"{lang}: gen {dt:.1f}s audio {dur:.2f}s RTF {dt/dur:.1f}"
+              f"{rss_s()} -> {out}")
     return []
