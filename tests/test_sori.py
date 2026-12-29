@@ -430,6 +430,15 @@ def test_benchmark_peak_rss_platform_safe():
     v = _peak_rss_gb()  # must not raise on any platform
     assert v is None or v > 0
 
+def test_torch_spec_by_python_version():
+    from sori.setup_env import torch_spec
+    assert torch_spec((3, 11, 9))[0] == "torch==2.7.1+cu126"
+    assert torch_spec((3, 12, 3))[0] == "torch==2.7.1+cu126"
+    t, ta, idx = torch_spec((3, 14, 11))
+    assert t == "torch==2.11.0+cu128" and ta.endswith("+cu128")
+    assert idx.endswith("/cu128")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -12,10 +12,28 @@ import subprocess
 import sys
 from pathlib import Path
 
-TORCH = "torch==2.7.1+cu126"
-TORCHAUDIO = "torchaudio==2.7.1+cu126"
-CUDA_INDEX = "https://download.pytorch.org/whl/cu126"
 TRANSFORMERS = "transformers==4.57.6"
+
+
+def torch_spec(version=None):
+    """CUDA torch pin matching the venv Python.
+
+    3.11/3.12: proven training combo torch 2.7.1+cu126.
+    3.14+: 2.7.1 has no wheels; torch 2.11.0+cu128 verified to
+    install and see CUDA on 3.14 (2026-12-29, RTX 4060 Ti).
+    GPT-SoVITS requirements on 3.14 are not yet fully verified --
+    some pins may build from source; prefer 3.11/3.12 for the
+    training venv until a full 3.14 install + generation passes.
+    """
+    v = version or sys.version_info
+    if (v[0], v[1]) >= (3, 14):
+        return ("torch==2.11.0+cu128", "torchaudio==2.11.0+cu128",
+                "https://download.pytorch.org/whl/cu128")
+    return ("torch==2.7.1+cu126", "torchaudio==2.7.1+cu126",
+            "https://download.pytorch.org/whl/cu126")
+
+
+TORCH, TORCHAUDIO, CUDA_INDEX = torch_spec()
 EXTRA_DEPS = ["matplotlib", "resampy", "eunjeon", "fast_langdetect",
                "huggingface_hub"]
 
