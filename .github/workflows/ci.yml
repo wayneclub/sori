@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: pip install numpy scipy pytest
+      - name: Byte-compile all sources
+        run: python -m compileall -q sori tests
+      - name: Run tests
+        run: python -m pytest tests/ -q
+      - name: CLI smoke
+        run: |
+          python -m sori --version
+          python -m sori --help
+          python -m sori status
