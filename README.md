@@ -103,3 +103,8 @@ subcommands above.)
 MIT. See [LICENSE](LICENSE). The license covers this code only; it
 grants no rights to any voice, recording, or trained weights, which
 stay with their owners and are never included in this repository.
+
+## Support
+
+sori is free and open source. If it helped you train a voice you love,
+you can [buy me a coffee](https://buymeacoffee.com/wayneclub) to support continued development.
