@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 from .errors import SoriError
+from .audio import find_tool
 from .metrics import naturalness, pareto, score_clip
 
 
@@ -24,8 +25,12 @@ def _gen_kwargs(cfg, temperature=None, top_k=None, seed=None):
 
 
 def _reference(cfg, layout, lang):
-    ref = cfg["references"].get(lang) or cfg["references"]["ko"]
-    return layout.resolve(ref["path"]), ref["text"], lang
+    if lang in cfg["references"]:
+        ref, ref_lang = cfg["references"][lang], lang
+    else:  # fall back to first configured reference, with ITS language
+        ref_lang = next(iter(cfg["references"]))
+        ref = cfg["references"][ref_lang]
+    return layout.resolve(ref["path"]), ref["text"], ref_lang
 
 
 def _load(cfg, layout, s1, s2, device):
@@ -73,7 +78,8 @@ def sweep(cfg, layout, s1_list, s2_list, device="cuda",
                 "silence_ratio": m["silence_ratio"],
                 "articulation_error_pct": round(
                     100 * (m["articulation_cps"]
-                           / orig["articulation_cps"] - 1), 1),
+                           / orig["articulation_cps"] - 1), 1)
+                if orig["articulation_cps"] else None,
                 "f0_error_pct": round(
                     100 * (m["f0"]["median"] / orig["f0"]["median"] - 1), 1)
                 if m["f0"] and orig["f0"] else None,
@@ -88,9 +94,13 @@ def sweep(cfg, layout, s1_list, s2_list, device="cuda",
                       encoding="utf-8")
     print("Pareto front:")
     for r in front:
+        artic = r["articulation_error_pct"]
+        f0e = r["f0_error_pct"]
         print(f"  {r['config']} cos={r['cosine']:.4f} "
-              f"artic={r['articulation_error_pct']:+.1f}% "
-              f"f0={r['f0_error_pct']:+.1f}%")
+              f"artic={artic:+.1f}% " if artic is not None else
+              f"  {r['config']} cos={r['cosine']:.4f} artic=n/a ",
+              end="")
+        print(f"f0={f0e:+.1f}%" if f0e is not None else "f0=n/a")
     return [report]
 
 
@@ -108,7 +118,7 @@ def audition(cfg, layout, label, s1, s2, device="cpu", **kw):
         wav = layout.audition / f"{label}-{lang}.wav"
         save_wav(wav, sr, y)
         mp3 = wav.with_suffix(".mp3")
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(wav),
+        subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(wav),
                         "-codec:a", "libmp3lame", "-q:a", "2", str(mp3)],
                        check=True)
         m = score_clip(wav, text, original=layout.resolve(
@@ -159,7 +169,7 @@ def _save_output(output, sr, y):
     save_wav(output, sr, y)
     if str(output).endswith(".mp3"):
         tmp = str(output) + ".tmp.mp3"
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(output),
+        subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(output),
                         "-codec:a", "libmp3lame", "-q:a", "2", tmp],
                        check=True)
         Path(tmp).replace(output)
@@ -182,7 +192,7 @@ def _peak_rss_gb():
         import resource
         import sys
         kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        return kb / 1e6 if sys.platform == "darwin" else kb / 1e6
+        return kb / 1e9 if sys.platform == "darwin" else kb / 1e6  # bytes vs KB
     except Exception:
         return None
 

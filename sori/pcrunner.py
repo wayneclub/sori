@@ -111,6 +111,10 @@ class Runner:
             zip_path = self.base / self.cfg["data_zip"]
             self.data.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path) as z:
+                base = self.data.resolve()
+                for m in z.infolist():  # zip-slip guard
+                    if not (base / m.filename).resolve().is_relative_to(base):
+                        raise ValueError(f"unsafe zip entry {m.filename}")
                 z.extractall(self.data)
         lines = [l for l in (self.data / list_name)
                  .read_text(encoding="utf-8").splitlines() if l]
@@ -288,6 +292,10 @@ def main():
         print("dry-run only")
         return 0
     stages = args.stages or runner.plan()["stages"]
+    unknown = [s for s in stages if s not in runner.plan()["stages"]]
+    if unknown:
+        ap.error(f"unknown stage(s) {unknown}; choose from "
+                 f"{runner.plan()['stages']}")
     for name in stages:
         runner.stage(getattr(runner, name))
     print("ALL REQUESTED STAGES DONE")

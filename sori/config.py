@@ -114,6 +114,7 @@ def parse_yaml(text):
     """Small YAML subset: nested maps by indent, block/inline lists,
     scalars, quoted strings, comments. Enough for character.yaml and
     dependency-free (the training PC venv stays untouched)."""
+    text = text.lstrip("\ufeff")  # Windows editors/PowerShell write a BOM
     lines = []
     for raw in text.splitlines():
         stripped = _strip_comment(raw).rstrip()
@@ -138,6 +139,8 @@ def parse_yaml(text):
                 raise ConfigError(f"config line not 'key: value': "
                                   f"{lines[pos][1]!r}")
             key, val = key.strip(), val.strip()
+            if key in out:
+                raise ConfigError(f"duplicate config key {key!r}")
             pos += 1
             if val == "":
                 if pos < len(lines) and lines[pos][0] > indent:
@@ -241,15 +244,15 @@ def _merge(defaults, user, path=""):
         if isinstance(defaults[key], dict):
             if not isinstance(val, dict):
                 raise ConfigError(f"{dotted} must be a mapping, got {val!r}")
-            # open-ended maps (references/audition sentences by language)
-            if defaults[key] and all(isinstance(v, dict)
-                                     for v in defaults[key].values()):
+            # open-ended map: references by language (audition is NOT
+            # open-ended; its sub-maps are handled below)
+            if key == "references" and defaults[key]:
                 out[key] = {lang: _merge(defaults[key].get(
                     lang, next(iter(defaults[key].values()))), sub,
                     f"{dotted}.{lang}") for lang, sub in val.items()}
             elif set(defaults[key]) and all(
                     isinstance(v, (str, list)) for v in defaults[key].values()) \
-                    and key in ("sentences", "originals", "heldout", "modes"):
+                    and key in ("sentences", "originals", "heldout", "modes", "combos"):
                 if not isinstance(val, dict):
                     raise ConfigError(f"{dotted} must be a mapping, got {val!r}")
                 out[key] = {**defaults[key], **val}

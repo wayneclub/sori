@@ -115,6 +115,7 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
                     return 0
                 continue
             with conn:
+                conn.settimeout(600)  # a silent client must not wedge us
                 try:
                     data = b""
                     while not data.endswith(b"\n"):
@@ -159,6 +160,8 @@ def request(req, port=DEFAULT_PORT, timeout=600):
             if not chunk:
                 break
             data += chunk
+            if len(data) > 1_000_000:
+                raise SoriError("resident response too large (>1 MB)")
     return json.loads(data.decode("utf-8"))
 
 

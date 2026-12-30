@@ -107,7 +107,9 @@ class Remote:
                    f"{self.target}:{self.remote_dir}/{remote_rel}"])
 
     def pull(self, remote_rel, local):
-        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        local = Path(local)
+        (local if local.suffix == "" else local.parent).mkdir(
+            parents=True, exist_ok=True)
         self._run(["scp", *self.ssh_opts,
                    f"{self.target}:{self.remote_dir}/{remote_rel}",
                    str(local)])
@@ -161,9 +163,11 @@ def train(cfg, layout, execute=False, stages=None, skip_sync=False):
                f'set "PYTHONUTF8=1" && set "PYTHONPATH=.." && ..\\{venv_py} -m sori.pcrunner '
                f'--config ..\\pc_config_{exp}.json {" ".join(stages)}')
     weights_dir = layout.weights
+    weights_dir.mkdir(parents=True, exist_ok=True)
     for pat in (f"GPT-SoVITS/GPT_weights_v2ProPlus/{exp}-e*.ckpt",
                 f"GPT-SoVITS/SoVITS_weights_v2ProPlus/{exp}_e*.pth"):
-        remote.pull(pat, weights_dir / Path(pat).name.replace("*", ""))
+        # scp glob -> directory; a file dest would collide checkpoints
+        remote.pull(pat, weights_dir)
     remote.pull(f"stage_status_{exp}.json",
                 layout.reports / f"stage_status_{exp}.json")
     for w in sorted(weights_dir.glob("*")):

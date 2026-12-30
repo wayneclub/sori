@@ -304,7 +304,9 @@ def test_import_synthetic_with_transcribe_cmd():
         wavfile.write(str(src), sr, y)
         out = dataset.import_audio(
             cfg, layout, str(src), "ko",
-            transcribe_cmd="echo imported sentence")
+            # echo is a shell builtin on Windows (no echo.exe)
+            transcribe_cmd=(f'"{sys.executable}" -c '
+                            '"print(\'imported sentence\')"'))
         assert out == [layout.import_list]
         rows = layout.import_list.read_text(encoding="utf-8").splitlines()
         assert rows and "imported sentence" in rows[0]
@@ -372,6 +374,7 @@ def test_config_validate_bad_types_never_crashes():
 
 
 def test_yaml_inline_quoted_commas_and_escapes():
+    assert parse_yaml("\ufeffname: demo") == {"name": "demo"}  # BOM
     assert parse_yaml('a: [1, "x,y"]') == {"a": [1, "x,y"]}
     from sori.config import dump_yaml
     data = {"text": 'say "hi": ok \\ path'}
@@ -437,6 +440,56 @@ def test_torch_spec_by_python_version():
     t, ta, idx = torch_spec((3, 14, 11))
     assert t == "torch==2.11.0+cu128" and ta.endswith("+cu128")
     assert idx.endswith("/cu128")
+
+
+def test_audit_032_regressions():
+    # metrics/setup_env missing imports (NameError paths)
+    import sori.metrics as metrics
+    import sori.setup_env as setup_env
+    assert hasattr(metrics, "sys") and hasattr(setup_env, "urllib")
+    assert hasattr(setup_env, "zipfile")
+    # float wav scoring must not zero out
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "f.wav"
+        wavfile.write(str(f), 32000,
+                      (0.5 * np.sin(np.linspace(0, 600, 32000))).astype("float32"))
+        m = metrics.score_clip(f, "hello world test")
+        assert m["duration_s"] == 1.0 and m["silence_ratio"] < 0.5
+    # pareto tolerates None metrics
+    rows = [{"config": "a", "articulation_error_pct": None, "cosine": 0.9},
+            {"config": "b", "articulation_error_pct": 3.0, "cosine": 0.9}]
+    assert [r["config"] for r in metrics.pareto(rows)] == ["b"]
+    # reference fallback carries its own language
+    from sori.config import DEFAULTS, Layout
+    from sori.evaluate import _reference
+    import copy
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["references"] = {"ko": {"path": "refs/ref-ko.wav", "text": "x"}}
+    _, _, lang = _reference(cfg, Layout("/tmp/x"), "zh")
+    assert lang == "ko"
+    # duplicate yaml keys rejected; custom combo names allowed
+    try:
+        parse_yaml("name: a\nname: b\n")
+        raise AssertionError("duplicate key accepted")
+    except ConfigError:
+        pass
+    cfg2 = copy.deepcopy(DEFAULTS)
+    cfg2["name"] = "x"
+    cfg2["references"]["ko"]["text"] = cfg2["references"]["zh"]["text"] = "t"
+    cfg2["audition"]["combos"]["D"] = [5, 6]
+    from sori.config import _merge
+    assert _merge(DEFAULTS, {"audition": {"combos": {"D": [5, 6]}}})[
+        "audition"]["combos"]["D"] == [5, 6]
+    # malformed train list raises with line number
+    from sori.audio import read_train_list
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "bad.list"
+        f.write_text("only|three|fields\n", encoding="utf-8")
+        try:
+            read_train_list(f)
+            raise AssertionError("bad list accepted")
+        except ValueError as e:
+            assert ":1:" in str(e)
 
 
 if __name__ == "__main__":

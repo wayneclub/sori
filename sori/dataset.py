@@ -5,13 +5,15 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
-from .audio import (SR, convert_wav32k, is_valid_clip, read_train_list,
+from .audio import (SR, convert_wav32k, find_tool, is_valid_clip,
+                    read_train_list,
                     silence_ratio, trim_clip, write_train_list)
 from .errors import SoriError
 
@@ -38,7 +40,8 @@ def parse_http_stop(returncode, output, scrub_paths):
     return int(m.group(1)) if m else None
 
 
-def _synthesize(helper, ref_id, lang, text, model, final_path, stop):
+def _synthesize(helper, ref_id, lang, text, model, final_path, stop,
+                speed=1.0):
     raw = str(final_path) + ".raw.wav"
     fish_lang = "ko" if lang == "ko" else "zh-TW"
     for _ in range(3):
@@ -46,11 +49,11 @@ def _synthesize(helper, ref_id, lang, text, model, final_path, stop):
             raise ApiStop("stopped")
         cmd = [sys.executable, helper, "tts", "--reference-id", ref_id,
                "--language", fish_lang, "--model", model, "--format", "wav",
-               "--speed", "1.0", "--output", raw, "--text", text]
+               "--speed", str(speed), "--output", raw, "--text", text]
         if lang == "zh":
             cmd.append("--chinese-phonemes")
         # Helper stdout may contain the reference id: capture, discard.
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         status = parse_http_stop(r.returncode,
                                  (r.stdout or "") + (r.stderr or ""),
                                  [raw, final_path])
@@ -79,10 +82,15 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
     model = model or cfg["capture"]["model"]
     parallel = parallel or cfg["capture"]["parallel"]
     rows = []
-    for line in Path(sentences_path).read_text(encoding="utf-8").splitlines():
+    for n, line in enumerate(
+            Path(sentences_path).read_text(encoding="utf-8").splitlines(), 1):
         if line.strip() and not line.startswith("#"):
-            lang, tag, text = line.split("|", 2)
-            rows.append((lang.strip(), tag.strip(), text.strip()))
+            parts = line.split("|", 2)
+            if len(parts) != 3 or not parts[2].strip():
+                raise SoriError(
+                    f"{sentences_path}:{n}: expected lang|tag|sentence, "
+                    f"got {line!r}")
+            rows.append(tuple(p.strip() for p in parts))
     layout.raw_wav.mkdir(parents=True, exist_ok=True)
     jobs = []
     for i, (lang, tag, text) in enumerate(rows):
@@ -99,7 +107,8 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
     try:
         with concurrent.futures.ThreadPoolExecutor(parallel) as ex:
             futs = {ex.submit(_synthesize, helper, ref_id, lang, text,
-                              model, path, stop): idx
+                              model, path, stop,
+                              cfg["capture"].get("speed", 1.0)): idx
                     for idx, lang, text, path in jobs}
             for fut in concurrent.futures.as_completed(futs):
                 if fut.result():
@@ -130,7 +139,7 @@ def _run(cmd):
 
 
 def silence_segments(wav, min_s=3.0, max_s=8.0):
-    r = subprocess.run(["ffmpeg", "-i", str(wav), "-af",
+    r = subprocess.run([find_tool("ffmpeg"), "-i", str(wav), "-af",
                         "silencedetect=noise=-40dB:d=0.35", "-f", "null", "-"],
                        capture_output=True, text=True)
     dur_m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", r.stderr)
@@ -231,7 +240,7 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         mono = _separate_vocals(mono, work)
     elif vocal_isolation_cmd:
         vocals = work / "vocals.wav"
-        _run(vocal_isolation_cmd.format(input=mono, output=vocals).split())
+        _run(shlex.split(vocal_isolation_cmd.format(input=mono, output=vocals)))
         mono = vocals
     transcriber = (_WhisperTranscriber(whisper_model)
                    if transcribe == "whisper" else None)
@@ -244,7 +253,7 @@ def import_audio(cfg, layout, source, language, start_index=1001,
             idx += 1  # never overwrite clips from an earlier import
         out = layout.raw_wav / f"clip_{idx:03d}.wav"
         idx += 1
-        _run(["ffmpeg", "-y", "-v", "error", "-ss", str(a), "-to", str(b),
+        _run([find_tool("ffmpeg"), "-y", "-v", "error", "-ss", str(a), "-to", str(b),
               "-i", str(mono), "-ar", str(SR), "-ac", "1",
               "-sample_fmt", "s16", str(out)])
         if not is_valid_clip(out, min_dur=2.5):
@@ -254,7 +263,7 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         if transcriber is not None:
             text = transcriber(out, language)
         elif transcribe_cmd:
-            r = subprocess.run(transcribe_cmd.format(input=out).split(),
+            r = subprocess.run(shlex.split(transcribe_cmd.format(input=out)),
                                capture_output=True, text=True)
             text = r.stdout.strip()
         if text:
@@ -289,7 +298,12 @@ def preprocess(cfg, layout, list_path=None):
     layout.trim_wav.mkdir(parents=True, exist_ok=True)
     layout.reports.mkdir(parents=True, exist_ok=True)
     before, after, dur_b, dur_a, by_lang, out_rows = [], [], 0, 0, {}, []
+    seen_names = set()
     for path, spk, lang, text in rows:
+        if Path(path).name in seen_names:
+            raise SoriError(f"duplicate clip basename {Path(path).name} "
+                            f"in {src}; trimmed output would overwrite")
+        seen_names.add(Path(path).name)
         sr, y = wavfile.read(path)
         if sr != SR or y.ndim != 1:
             raise SoriError(f"{path}: expected 32 kHz mono, got sr={sr} "

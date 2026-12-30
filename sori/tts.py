@@ -17,7 +17,33 @@ from scipy.io import wavfile
 CLAUSE_PAUSE_S = 0.30  # default; config generation.clause_pause_s
 
 
+def _patch_torchaudio_load():
+    """torchaudio>=2.9 delegates load() to TorchCodec, which needs
+    FFmpeg shared libraries; without them GPT-SoVITS reference-audio
+    loading dies even though the wav is plain PCM. Fall back to
+    soundfile (already a librosa dependency) with the same
+    (tensor[channels, frames], sample_rate) contract."""
+    try:
+        import torchaudio
+    except ImportError:
+        return
+    orig = torchaudio.load
+
+    def load(uri, *args, **kw):
+        try:
+            return orig(uri, *args, **kw)
+        except Exception:
+            import soundfile as sf
+            import torch
+            data, sr = sf.read(str(uri), dtype="float32",
+                               always_2d=True)
+            return torch.from_numpy(data.T.copy()), sr
+
+    torchaudio.load = load
+
+
 def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
+    _patch_torchaudio_load()
     import os
     import sys
     gptsovits_dir = Path(gptsovits_dir)
@@ -67,6 +93,8 @@ def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,
             "text_split_method": "cut5", "speed_factor": 1.0,
             "seed": seed, "repetition_penalty": repetition_penalty}):
         chunks.append(np.asarray(audio))
+    if not chunks:
+        raise RuntimeError("TTS produced no audio chunks")
     return sr, np.concatenate(chunks)
 
 

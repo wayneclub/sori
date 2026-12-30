@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.2 — 2026-12-30
+
+Full audit fixes. Resident measured on RTX 4060 Ti: cold 48.6 s,
+resident repeat generate 2.2 s (load 0 s). Python 3.14 training venv
+verified (186 pkgs, segmented install; bulk pip wedged the PC twice,
+install in small batches with liveness checks).
+
+- Missing imports crashed real paths: `metrics.speaker_cosine`
+  (`sys`), `setup_env.download_pretrained` (`urllib`/`zipfile`).
+- Float WAVs scored as silence (astype int16 zeroed -1..1 samples).
+- Sweep crashed printing Pareto rows with missing F0/articulation;
+  pareto now drops None-metric rows; articulation div-by-zero guard.
+- Reference fallback used the requested language label with another
+  language's clip; now carries the clip's own language.
+- Capture: malformed sentence lines error with line number (was
+  traceback); config capture.speed was validated but ignored
+  (hard-coded 1.0); helper subprocess gets a 300 s timeout.
+- Import custom commands shlex-split (quoted paths with spaces work).
+- Preprocess rejects duplicate clip basenames (silent overwrite).
+- Resident: silent client can no longer wedge the server
+  (connection timeout); client caps response size like requests.
+- Corrupt registry.json with wrong types no longer crashes CLI.
+- Remote train pulled checkpoint globs onto one colliding filename;
+  now pulls into the weights directory.
+- Backup verify tolerates malformed SHA256SUMS lines; train lists
+  validate field count with line numbers.
+- TTS empty-output raises instead of concatenate crash; duplicate
+  YAML keys rejected; custom audition combo names allowed.
+- PC runner: unknown stage names error cleanly; dataset zip-slip
+  guard on extract.
+- Peak-RSS units fixed on macOS (bytes, not KB).
+- Runtime ffmpeg/ffprobe lookup now uses the training-PC
+  tools/ffmpeg/bin layout like doctor did (import died WinError 2
+  on PC while doctor passed).
+
 ## 0.3.1 — 2026-12-28
 
 Defect fixes from a full audit + real-PC benchmark attempt.

@@ -23,7 +23,11 @@ from .state import State
 def _registry():
     if REGISTRY.is_file():
         try:
-            return json.loads(REGISTRY.read_text(encoding="utf-8"))
+            reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+            if isinstance(reg, dict) \
+                    and isinstance(reg.get("characters"), dict):
+                reg.setdefault("active", None)
+                return reg
         except ValueError:
             pass
     return {"characters": {}, "active": None}

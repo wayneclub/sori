@@ -2,6 +2,7 @@
 voice speaking different sentences scores median ~0.82 against a fixed
 original with ERes2NetV2 embeddings. Calibrate targets accordingly
 (see docs/METRICS.md). The user's ear is the final judge."""
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,8 @@ def score_clip(path, text, original=None):
     sr, y = wavfile.read(path)
     if y.ndim > 1:
         y = y[:, 0]
+    if y.dtype.kind == "f":  # float wav -1..1: astype(int16) would zero it
+        y = (y.clip(-1, 1) * 32767).astype(np.int16)
     out = {"duration_s": round(len(y) / sr, 2),
            "silence_ratio": round(silence_ratio(y.astype(np.int16)), 3),
            "articulation_cps": round(
@@ -66,6 +69,7 @@ def naturalness(path):
 
 def pareto(rows, x="articulation_error_pct", y="cosine"):
     """Non-dominated rows: lower x better, higher y better."""
+    rows = [r for r in rows if r.get(x) is not None and r.get(y) is not None]
     front = []
     for r in rows:
         dominated = any(o is not r and o[x] <= r[x] and o[y] >= r[y]

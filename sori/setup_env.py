@@ -10,6 +10,8 @@ Win32_Process.Create (docs/PC-TRAINING.md).
 """
 import subprocess
 import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
 TRANSFORMERS = "transformers==4.57.6"
@@ -21,9 +23,12 @@ def torch_spec(version=None):
     3.11/3.12: proven training combo torch 2.7.1+cu126.
     3.14+: 2.7.1 has no wheels; torch 2.11.0+cu128 verified to
     install and see CUDA on 3.14 (2026-12-29, RTX 4060 Ti).
-    GPT-SoVITS requirements on 3.14 are not yet fully verified --
-    some pins may build from source; prefer 3.11/3.12 for the
-    training venv until a full 3.14 install + generation passes.
+    GPT-SoVITS requirements on 3.14 verified 2026-12-30 in small
+    segmented batches (one bulk install wedged the PC twice):
+    everything installs except gradio<5 (pillow pin has no 3.14
+    wheel; UI only) and pydantic<=2.10.6 (pydantic-core source
+    build fails; newer pydantic works). funasr pulls numpy>=2 and
+    umap-learn 0.6; re-pin numpy<2 + umap-learn==0.5.12 after.
     """
     v = version or sys.version_info
     if (v[0], v[1]) >= (3, 14):

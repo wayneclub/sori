@@ -8,6 +8,25 @@ import shutil
 import subprocess
 from pathlib import Path
 
+def find_tool(name):
+    """ffmpeg/ffprobe: PATH first, then training-PC layout
+    <base>/tools/ffmpeg/bin beside the repo or cwd (doctor already
+    knew this layout; runtime calls did not, so import died with
+    WinError 2 on the PC while doctor passed)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    roots = [Path.cwd(), Path.cwd().parent,
+             Path(__file__).resolve().parent.parent,
+             Path(__file__).resolve().parent.parent.parent]
+    for root in roots:
+        for cand in (root / "tools" / "ffmpeg" / "bin" / f"{name}.exe",
+                     root / "tools" / "ffmpeg" / "bin" / name):
+            if cand.is_file():
+                return str(cand)
+    return name  # let subprocess raise; callers wrap with a hint
+
+
 SR = 32000
 FRAME = 320  # 10 ms at 32 kHz
 
@@ -25,7 +44,7 @@ def probe(path):
     p = Path(path)
     if not p.is_file() or p.stat().st_size < 1000:
         return None
-    r = subprocess.run(["ffprobe", "-v", "quiet", "-print_format", "json",
+    r = subprocess.run([find_tool("ffprobe"), "-v", "quiet", "-print_format", "json",
                         "-show_streams", "-show_format", str(p)],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -37,7 +56,7 @@ def probe(path):
         dur = float(info["format"]["duration"])
     except (KeyError, IndexError, ValueError, json.JSONDecodeError):
         return None
-    v = subprocess.run(["ffmpeg", "-i", str(p), "-af", "volumedetect",
+    v = subprocess.run([find_tool("ffmpeg"), "-i", str(p), "-af", "volumedetect",
                         "-f", "null", "-"], capture_output=True, text=True)
     m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", v.stderr)
     return sr, ch, dur, float(m.group(1)) if m else -999.0
@@ -52,7 +71,7 @@ def is_valid_clip(path, min_dur=0.5):
 def convert_wav32k(src, dst):
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+    r = subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(src),
                         "-ar", str(SR), "-ac", "1", "-sample_fmt", "s16",
                         str(dst)], capture_output=True, text=True)
     return r.returncode == 0
@@ -140,9 +159,14 @@ def trim_clip(y, head_s=0.05, tail_s=0.10, internal_cap_s=0.35,
 
 def read_train_list(path):
     rows = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for n, line in enumerate(
+            Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if line.strip():
-            rows.append(line.split("|", 3))
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                raise ValueError(
+                    f"{path}:{n}: expected path|speaker|lang|text")
+            rows.append(parts)
     return rows
 
 
@@ -182,6 +206,9 @@ def backup_verify(directory):
         if not line.strip():
             continue
         total += 1
+        if "  " not in line:
+            bad.append(line)
+            continue
         expected, rel = line.split("  ", 1)
         p = directory / rel
         if not p.exists() or sha256(p) != expected:
