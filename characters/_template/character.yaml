@@ -66,6 +66,7 @@ metrics:
   heldout_cosine_avg_min: 0.9
   f0_error_pct_max: 5.0
   articulation_error_pct_max: 5.0
+  speech_rate_error_pct_max: 5.0
   silence_ratio_delta_max: 0.05
 capture:
   model: s3-pro-free

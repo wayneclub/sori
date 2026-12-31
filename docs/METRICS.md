@@ -25,10 +25,14 @@ baseline. Calibrated targets instead:
   speech rate can look right while words rush behind long pauses.
   Score/sweep/audition report both, plus voiced/pause seconds.
 - Silence ratio within ~5 points of the original.
-- Naturalness proxies near original: F0 width (semitones), contour
-  smoothness, pause placement, sentence-final lengthening/decay.
-  Flat F0, uniform pauses, abrupt endings = robotic, reject even if
-  cosine is high.
+- Naturalness proxy near original: F0 width (semitones p10-p90) is
+  what `naturalness` computes; contour smoothness, pause placement
+  and sentence-final lengthening/decay are judged by ear. Flat F0,
+  uniform pauses, abrupt endings = robotic, reject even if cosine
+  is high.
+- The `metrics:` targets in character.yaml are the acceptance bar
+  to compare reported values against; sweep/audition/status report
+  the numbers, they do not auto-approve or auto-reject.
 
 ## What to measure per variant
 

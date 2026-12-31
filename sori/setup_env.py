@@ -132,9 +132,17 @@ def download_pretrained(repo=".", with_v5=False):
     g2pw = repo / "GPT_SoVITS" / "text" / "G2PWModel"
     if not g2pw.exists():
         zpath = pm / "G2PWModel.zip"
-        urllib.request.urlretrieve(
-            "https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained"
-            "/resolve/main/G2PWModel.zip", zpath)
+        try:
+            with urllib.request.urlopen(
+                    "https://huggingface.co/XXXXRT/"
+                    "GPT-SoVITS-Pretrained/resolve/main/"
+                    "G2PWModel.zip", timeout=120) as resp, \
+                    open(zpath, "wb") as out:
+                while chunk := resp.read(1 << 20):
+                    out.write(chunk)
+        except OSError as e:
+            raise SoriError(f"G2PWModel download failed: {e} "
+                            f"(rerun to resume)")
         dest = (repo / "GPT_SoVITS" / "text").resolve()
         with zipfile.ZipFile(zpath) as z:
             for m in z.infolist():  # zip-slip guard (network download)
@@ -165,7 +173,11 @@ def main(argv=None):
     ap.add_argument("--repo", default=".")
     ap.add_argument("--with-v5", action="store_true")
     args = ap.parse_args(argv)
-    return download_pretrained(args.repo, args.with_v5)
+    try:
+        return download_pretrained(args.repo, args.with_v5)
+    except SoriError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

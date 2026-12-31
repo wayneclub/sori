@@ -7,12 +7,12 @@ audition. Config comes from a JSON file (see sori/pc_config.example.json)
 so no character names, paths or reference texts live in code.
 
 Usage on the PC:
-  python pc_runner.py --config pc_config.json            # all stages
-  python pc_runner.py --config pc_config.json s2 s1      # subset
-  python pc_runner.py --config pc_config.json --dry-run  # print plan
+  python -m sori.pcrunner --config pc_config.json            # all stages
+  python -m sori.pcrunner --config pc_config.json s2 s1      # subset
+  python -m sori.pcrunner --config pc_config.json --dry-run  # print plan
 
-Checkpoint policy: s2 save_every_epoch=2 (e2/e4/e6), s1
-save_every_n_epoch=5 (e5/e10/e15). Keep every checkpoint: audition and
+Checkpoint policy: save interval derives from the requested
+checkpoints (default s2 e2/e4/e6, s1 e5/e10/e15). Keep every checkpoint: audition and
 sweep variants must never need a retrain. Experiment name is unique per
 run; old experiments/weights are never overwritten.
 """
@@ -43,8 +43,43 @@ SOVITS_ROOT = "SoVITS_weights_v2ProPlus"
 GPT_ROOT = "GPT_weights_v2ProPlus"
 
 
+def _pos_int(cfg, key, default):
+    v = cfg.get(key, default)
+    if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+        raise ValueError(f"pc config {key} must be a positive "
+                         f"integer, got {v!r}")
+    return v
+
+
+def _save_interval(checkpoints, default):
+    """GPT-SoVITS saves every N epochs (one interval, not a list).
+    The gcd of the requested checkpoints is the largest interval
+    that still writes every requested epoch (extra intermediate
+    checkpoints are kept, per policy). Hard-coding 2/5 silently
+    ignored training.s*_checkpoints from character.yaml."""
+    import math
+    if not checkpoints:
+        return default
+    vals = []
+    for v in checkpoints:
+        if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+            raise ValueError(f"pc config checkpoints must be positive "
+                             f"epochs, got {checkpoints!r}")
+        vals.append(v)
+    interval = vals[0]
+    for v in vals[1:]:
+        interval = math.gcd(interval, v)
+    return interval
+
+
 class Runner:
     def __init__(self, cfg):
+        if not isinstance(cfg, dict):
+            raise ValueError("pc config must be a JSON object")
+        for key in ("base_dir", "data_dir", "exp_name"):
+            if not isinstance(cfg.get(key), str) or not cfg.get(key):
+                raise ValueError(f"pc config {key} must be a non-empty "
+                                 f"string, got {cfg.get(key)!r}")
         self.cfg = cfg
         self.base = Path(cfg["base_dir"])          # work dir on the PC
         self.repo = self.base / cfg.get("gptsovits_dir", "GPT-SoVITS")
@@ -54,9 +89,13 @@ class Runner:
         self.exp = cfg["exp_name"]
         self.exp_dir = self.repo / "logs" / self.exp
         self.status = self.base / f"stage_status_{self.exp}.json"
-        self.s2_epochs = int(cfg.get("s2_epochs", 6))
-        self.s1_epochs = int(cfg.get("s1_epochs", 15))
-        self.batch = int(cfg.get("batch_size", 2))
+        self.s2_epochs = _pos_int(cfg, "s2_epochs", 6)
+        self.s1_epochs = _pos_int(cfg, "s1_epochs", 15)
+        self.batch = _pos_int(cfg, "batch_size", 2)
+        self.s2_save_every = _save_interval(
+            cfg.get("s2_checkpoints"), 2)
+        self.s1_save_every = _save_interval(
+            cfg.get("s1_checkpoints"), 5)
 
     # -- plumbing ------------------------------------------------------
     def env(self, extra=None):
@@ -86,6 +125,7 @@ class Runner:
                 data = {}
         data[stage] = {"state": state,
                        "time": time.strftime("%Y-%m-%d %H:%M:%S"), **extra}
+        self.status.parent.mkdir(parents=True, exist_ok=True)
         self.status.write_text(json.dumps(data, ensure_ascii=False,
                                           indent=2), encoding="utf-8")
 
@@ -108,7 +148,15 @@ class Runner:
         """Unzip dataset if needed, absolutize train list, verify GPU."""
         list_name = self.cfg.get("train_list", "train-trim-relative.list")
         if not (self.data / list_name).exists():
+            if not self.cfg.get("data_zip"):
+                raise FileNotFoundError(
+                    f"train list not found: {self.data / list_name} "
+                    f"and pc config has no data_zip to extract")
             zip_path = self.base / self.cfg["data_zip"]
+            if not zip_path.is_file():
+                raise FileNotFoundError(
+                    f"dataset zip not found: {zip_path} "
+                    f"(prepare ran before sync?)")
             self.data.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(zip_path) as z:
                 base = self.data.resolve()
@@ -188,7 +236,14 @@ class Runner:
 
     def _merge_part(self, part_name, out_name, header=None):
         part = self.exp_dir / part_name
-        lines = part.read_text(encoding="utf-8").strip("\n").split("\n")
+        if not part.is_file():
+            raise FileNotFoundError(
+                f"preprocess part output missing: {part} "
+                f"(the prepare_datasets step above failed silently?)")
+        lines = [l for l in part.read_text(encoding="utf-8")
+                 .splitlines() if l.strip()]
+        if not lines:
+            raise ValueError(f"preprocess part output empty: {part}")
         body = ([header] if header else []) + lines
         (self.exp_dir / out_name).write_text("\n".join(body) + "\n",
                                              encoding="utf-8")
@@ -206,7 +261,7 @@ class Runner:
             "text_low_lr_rate": 0.4,
             "pretrained_s2G": PRE["s2g"], "pretrained_s2D": PRE["s2d"],
             "if_save_latest": False, "if_save_every_weights": True,
-            "save_every_epoch": 2, "gpu_numbers": "0",
+            "save_every_epoch": self.s2_save_every, "gpu_numbers": "0",
             "grad_ckpt": False, "lora_rank": 32,
         })
         data["model"]["version"] = VERSION
@@ -238,7 +293,7 @@ class Runner:
         (self.repo / GPT_ROOT).mkdir(exist_ok=True)
         data["train"].update({
             "batch_size": self.batch, "epochs": self.s1_epochs,
-            "save_every_n_epoch": 5, "if_save_every_weights": True,
+            "save_every_n_epoch": self.s1_save_every, "if_save_every_weights": True,
             "if_save_latest": False, "if_dpo": False,
             "half_weights_save_dir": GPT_ROOT, "exp_name": self.exp,
         })
@@ -287,6 +342,8 @@ class Runner:
         return {"exp_name": self.exp, "base_dir": str(self.base),
                 "repo": str(self.repo), "data_dir": str(self.data),
                 "s2_epochs": self.s2_epochs, "s1_epochs": self.s1_epochs,
+                "s2_save_every": self.s2_save_every,
+                "s1_save_every": self.s1_save_every,
                 "batch_size": self.batch,
                 "stages": ["prepare", "preprocess", "s2", "s1", "audition"]}
 
@@ -302,10 +359,10 @@ def main():
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         ap.error(f"cannot read pc config {args.config}: {e}")
-    for key in ("base_dir", "data_dir", "exp_name"):
-        if not cfg.get(key):
-            ap.error(f"pc config missing required key {key!r}")
-    runner = Runner(cfg)
+    try:
+        runner = Runner(cfg)
+    except ValueError as e:
+        ap.error(str(e))
     print(json.dumps(runner.plan(), indent=2))
     if args.dry_run:
         print("dry-run only")

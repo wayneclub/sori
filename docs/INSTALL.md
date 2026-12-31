@@ -3,18 +3,29 @@
 ## Pipeline utilities (any OS)
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+pip install -e .            # sori core (numpy + scipy); provides `sori`
+pip install -r requirements.txt   # + metrics extras (librosa etc.)
 # ffmpeg + ffprobe on PATH
 ```
 
 ## Training machine (Windows + NVIDIA GPU, known working)
 Automated: `sori setup-pc --base <workdir> --execute`
 (dry-run by default). Manual equivalent:
-- Python 3.11, Git, ffmpeg.
+- Python 3.11/3.12 (proven combo) or 3.14 (verified 2026-12-30,
+  see below), Git, ffmpeg.
 - Clone GPT-SoVITS (official repo), create venv, install its
-  requirements with CUDA torch: `torch==2.7.1+cu126`,
-  `transformers==4.57.6`. Verify `torch.cuda.is_available()` and the
-  GPU name before training.
+  requirements with CUDA torch matching the venv Python
+  (`sori setup-pc` picks the pin): 3.11/3.12 ->
+  `torch==2.7.1+cu126`; 3.14 -> `torch==2.11.0+cu128` (2.7.1 has no
+  3.14 wheels). `transformers==4.57.6`. Verify
+  `torch.cuda.is_available()` and the GPU name before training.
+- Python 3.14 caveats (measured): install GPT-SoVITS requirements in
+  small segmented batches with liveness checks, never one bulk pip
+  run (it wedged the training PC twice); `gradio<5` (pillow pin has
+  no 3.14 wheel; UI only) and `pydantic<=2.10.6` (source build
+  fails; newer pydantic works) do not install; funasr pulls
+  numpy>=2 and umap-learn 0.6, so re-pin `numpy<2` +
+  `umap-learn==0.5.12` afterwards.
 - Download official pretrained models only: v2ProPlus (+ speaker
   verification, HuBERT, RoBERTa). No community voice models.
 - Set `PYTHONUTF8=1` (quoted: `set "PYTHONUTF8=1"`) to avoid cp950

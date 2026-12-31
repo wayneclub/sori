@@ -35,8 +35,10 @@ def _registry():
 
 def _save_registry(reg):
     REGISTRY.parent.mkdir(parents=True, exist_ok=True)
-    REGISTRY.write_text(json.dumps(reg, ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+    tmp = REGISTRY.with_name(f".registry.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    tmp.replace(REGISTRY)
 
 
 def _register(name):
@@ -63,6 +65,8 @@ def _transition(state, command, stage, inputs, outputs, force, note=""):
 # --------------------------------------------------------------- commands
 def cmd_init_character(args):
     base = character_dir(args.name)
+    if base.exists() and not base.is_dir():
+        raise SoriError(f"{base} exists and is not a directory")
     if base.exists() and any(base.iterdir()) and not args.force:
         raise SoriError(f"{base} already exists; use --force to refill "
                         f"missing files (existing data is kept)")
@@ -404,7 +408,14 @@ def cmd_status(args):
         return 0
     active = _registry().get("active")
     for name in names:
-        layout = Layout(character_dir(name))
+        try:
+            layout = Layout(character_dir(name))
+        except SoriError:
+            if args.character:
+                raise
+            print(f"{name}: skipped (folder name is not a valid "
+                  f"character name)")
+            continue
         if args.character and not layout.root.is_dir():
             raise SoriError(
                 f"no character {name!r} at {layout.root}. "
@@ -501,7 +512,7 @@ def build_parser():
     char(p)
     p.add_argument("--s1", nargs="+", required=True)
     p.add_argument("--s2", nargs="+", required=True)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", default="cuda", choices=["cpu", "cuda"])
     p.add_argument("--temperatures", nargs="+", type=float,
                    default=[0.6, 0.8, 1.0])
     p.add_argument("--top-k", nargs="+", type=int, default=[5, 15])
@@ -513,7 +524,7 @@ def build_parser():
     p.add_argument("--label", required=True)
     p.add_argument("--s1", required=True)
     p.add_argument("--s2", required=True)
-    p.add_argument("--device", default="cpu")
+    p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--temperature", type=float)
     p.add_argument("--top-k", type=int)
     p.add_argument("--seed", type=int)
@@ -530,7 +541,7 @@ def build_parser():
     p.add_argument("--language", default="ko")
     p.add_argument("--text")
     p.add_argument("--output", default="out.wav")
-    p.add_argument("--device")
+    p.add_argument("--device", choices=["cpu", "cuda"])
     p.add_argument("--force", action="store_true",
                    help="generate before approval (recorded nowhere; "
                         "audition use)")

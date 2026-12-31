@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.3.4 — 2026-12-30
+
+Full audit + performance pass. Measured on this VM (5 s clips,
+medians): clip validation 164 ms -> 1.9 ms (PCM WAV read directly
+instead of ffprobe+ffmpeg subprocesses; capture also stopped
+re-validating every clip a second time, so a 600-clip resume check
+goes from ~3 min of subprocesses to ~1 s), frame silence
+1.62 -> 0.15 ms, trim 5.9 -> 3.0 ms, score_clip 5.7 -> 0.35 ms
+(one silence pass instead of three; naturalness reuses score's F0
+instead of running YIN twice per clip in sweep/audition/score),
+speaker embedding 34 -> 16 ms, speaker clustering at 120 clips
+101 -> 0.8 ms (pairwise cosine once + Lance-Williams updates).
+
+- PC audition: `-whole.wav` renders were actually clause-assembled
+  for Korean (generate's default), so the whole/clause A/B compared
+  a render against itself; modes are now explicit. Combos sharing a
+  checkpoint pair no longer reload the model; s2 weights pick newest
+  by mtime (lexical sort chose `_s999` over `_s1000`).
+- Resident: weights key includes size+mtime — retraining over the
+  same filename no longer serves the old voice forever.
+- Remote: dataset-zip SHA256 is compared against the PC copy (was
+  printed both sides, never checked); `mkdir` sync step is
+  idempotent (reruns failed); host/user starting with `-` rejected
+  (ssh option injection, e.g. `-oProxyCommand=...`); dry-run
+  validates stages/exp/host; local training uses the configured
+  GPT-SoVITS dir, this Python, and real reference paths (remote
+  defaults pointed nowhere locally); checkpoint save interval
+  derives from `training.s*_checkpoints` gcd instead of hard-coded
+  2/5 (requested epochs could never be written).
+- Config: NaN/inf no longer validate (range checks are False for
+  NaN); partial `references:` keeps other languages' defaults;
+  YAML same-indent block lists parse; dump->parse round-trips
+  scalar-looking strings ("123", "true", "~"); non-mapping config
+  and non-UTF-8 config error cleanly; `base_model` other than
+  v2ProPlus rejected instead of silently ignored.
+- Audio: uint16/32/64 and int8 normalization fixed (offset binary
+  centre / scaling), float NaN/inf sanitized; probe subprocesses
+  time out instead of hanging; train lists tolerate BOM, reject
+  empty fields, and write atomically; backup no longer
+  self-invalidates on a pre-existing SHA256SUMS.txt, hashes while
+  copying (one read pass), and stores POSIX paths.
+- Dataset: preprocess stages trimmed clips and only moves them in
+  after every clip succeeds (a mid-run failure left the old list
+  pointing at a half-overwritten set); import validates language
+  against config, transcribe/keep-speaker/segment values up front;
+  custom command template errors are clean; capture leaves no
+  `.raw.wav` litter and validates index/parallel types.
+- Evaluate: audition label cannot escape its directories, empty
+  audition sentences error instead of recording success, and
+  device/temperature/top_k/seed/reference checks all run before
+  the model load; score manifest paths stay inside the score dir,
+  corrupt WAVs and missing `--sv-ckpt` error cleanly; `.MP3`
+  output actually converts and a failed conversion leaves no
+  WAV-bytes-in-.mp3 behind; benchmark validates threads/device/
+  sentences and missing torch.
+- TTS: torchaudio load patch no longer stacks wrappers per reload;
+  relative checkout/weights paths resolve against the caller's cwd
+  before chdir; empty text/mode/clause-pause validated.
+- Docs/template consistency: template gains
+  `speech_rate_error_pct_max`; README sweep example fixed (repeated
+  `--s1` overwrote itself); CAPTURE speed is config, not fixed;
+  INSTALL covers Python 3.14 torch pin + segmented-install caveats;
+  ARCHITECTURE layout lists import files; METRICS states what
+  naturalness actually computes and that targets are not
+  auto-enforced; pc_config example formatted + checkpoints added.
+
 ## 0.3.3 — 2026-12-30
 
 Remaining-defects audit: import diarization/subtitles, speech-rate

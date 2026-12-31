@@ -25,7 +25,8 @@ sori capture --character mycharacter --only 402           # one clip test
   model (e.g. `s3-pro-free`, fair-use limits apply) or paid model
   (e.g. `s3-pro`, billed per UTF-8 bytes against API credit — note
   API credit is separate from app/subscription credit). Speed is
-  fixed at 1.0; pacing defects are diagnosed, not masked.
+  `capture.speed` (default 1.0); keep it at 1.0 unless you mean it —
+  pacing defects are diagnosed, not masked.
 - The adapter shells out to a small helper you control
   (`FISH_HELPER` / `paths.fish_helper`) with the API key held by your
   own credential store — sori never sees or stores the key. The voice

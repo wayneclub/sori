@@ -41,13 +41,17 @@ sori train --character mycharacter --execute
 ```
 
 What it does:
-1. Zips trimmed dataset + relative train list + reference clips,
-   SHA256 printed and verified on the PC.
+1. Zips trimmed dataset + relative train list + reference clips;
+   the zip SHA256 is compared against the PC's copy after upload
+   and training refuses to start on a mismatch.
 2. Syncs the `sori/` package and a generated `pc_config_<exp>.json`
    (from character.yaml) to the PC; runs `python -m sori.pcrunner`.
 3. Runs stages over SSH: prepare → preprocess (text/HuBERT/SV/semantic)
    → s2 (6 epochs, checkpoints e2/e4/e6) → s1 (15 epochs, e5/e10/e15)
-   → audition (A/B/C combos, Korean clause + whole, Chinese whole).
+   → audition (A/B/C combos, Korean whole + clause variants,
+   Chinese whole). Checkpoint save interval derives from
+   `training.s1_checkpoints` / `s2_checkpoints` (their gcd), so
+   every requested epoch is written.
 4. Pulls weights + stage status back; prints SHA256 of every weight.
    Back them up with `sori backup` before anything else.
 

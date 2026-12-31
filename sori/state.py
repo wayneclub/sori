@@ -42,13 +42,18 @@ NEXT_COMMAND = {
 
 
 def hash_inputs(paths):
-    """SHA256 over file contents (missing files hash as their name)."""
+    """SHA256 over file contents (missing files hash as their name).
+    Chunked: read_bytes() loaded whole inputs into memory."""
     h = hashlib.sha256()
     for p in paths:
         p = Path(p)
         h.update(str(p).encode())
+        h.update(b"\0")
         if p.is_file():
-            h.update(p.read_bytes())
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        h.update(b"\0")
     return h.hexdigest()
 
 

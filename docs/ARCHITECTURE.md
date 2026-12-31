@@ -73,7 +73,9 @@ is read and mapped onto the schema.
 characters/<name>/
   character.yaml  sentences.txt  state.json
   refs/                  reference clips per language
-  data/raw/wav/  data/raw/train.list
+  data/raw/wav/  data/raw/train.list        (capture)
+  data/raw/train-import.list                (import)
+  data/raw/import-work/  transcripts.todo.txt
   data/trim/wav/ data/trim/train.list
   weights/  audition/  reports/  backup/
 characters/registry.json   known characters + active (local only)

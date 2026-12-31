@@ -75,6 +75,8 @@ def _synthesize(helper, ref_id, lang, text, model, final_path, stop,
                 and is_valid_clip(final_path):
             os.remove(raw)
             return True
+    if os.path.isfile(raw):
+        os.remove(raw)  # do not leave .raw.wav litter in the dataset
     return False
 
 
@@ -92,13 +94,14 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
     model = model or cfg["capture"]["model"]
     parallel = parallel if parallel is not None \
         else cfg["capture"]["parallel"]
-    if not isinstance(parallel, int) or not (1 <= parallel <= 16):
+    if not isinstance(parallel, int) or isinstance(parallel, bool) \
+            or not (1 <= parallel <= 16):
         raise SoriError(f"parallel must be an integer in [1, 16], "
                         f"got {parallel!r}")
-    if start_index < 1:
-        raise SoriError(f"start_index must be >= 1, got {start_index}")
-    if only is not None and only < 1:
-        raise SoriError(f"only must be >= 1, got {only}")
+    for name, v in (("start_index", start_index), ("only", only)):
+        if v is not None and (not isinstance(v, int)
+                              or isinstance(v, bool) or v < 1):
+            raise SoriError(f"{name} must be an integer >= 1, got {v!r}")
     if not Path(sentences_path).is_file():
         raise SoriError(f"sentence file not found: {sentences_path}")
     rows = []
@@ -124,7 +127,7 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
         raise SoriError(f"--only {only} is outside the sentence range "
                         f"{start_index}..{start_index + len(rows) - 1}")
     layout.raw_wav.mkdir(parents=True, exist_ok=True)
-    jobs = []
+    jobs, valid = [], set()
     for i, (lang, tag, text) in enumerate(rows):
         idx = start_index + i
         if only and idx != only:
@@ -132,6 +135,7 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
         path = layout.raw_wav / f"clip_{idx:03d}.wav"
         if is_valid_clip(path):
             print(f"skip {idx} (valid)")
+            valid.add(idx)
             continue
         jobs.append((idx, lang, text, path))
     stop = threading.Event()
@@ -145,6 +149,7 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
             for fut in concurrent.futures.as_completed(futs):
                 if fut.result():
                     done += 1
+                    valid.add(futs[fut])  # _synthesize already verified
                 else:
                     failed += 1
                     print(f"FAILED clip {futs[fut]}")
@@ -153,8 +158,12 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
                         f"to resume (valid clips are skipped).")
     train_rows = []
     for i, (lang, tag, text) in enumerate(rows):
-        path = layout.raw_wav / f"clip_{start_index + i:03d}.wav"
-        if is_valid_clip(path):
+        idx = start_index + i
+        path = layout.raw_wav / f"clip_{idx:03d}.wav"
+        # clips checked/generated above are not re-probed (that was a
+        # second full validation pass over the whole dataset); only
+        # rows outside an --only run still need their first check
+        if idx in valid or is_valid_clip(path):
             train_rows.append([str(path), cfg["name"], lang, text])
     if not train_rows:
         raise SoriError("capture produced no valid clips; check the "
@@ -164,6 +173,17 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
     if failed:
         raise SoriError(f"{failed} clips failed; rerun to resume")
     return [layout.raw_list]
+
+
+def _format_cmd(template, **kw):
+    """Expand a user command template; stray braces/quotes are a
+    clean error, not a KeyError/shlex traceback."""
+    try:
+        return shlex.split(template.format(**kw))
+    except (KeyError, IndexError, ValueError) as e:
+        raise SoriError(f"bad command template {template!r}: {e} "
+                        f"(placeholders: "
+                        f"{', '.join('{' + k + '}' for k in kw)})")
 
 
 def _run(cmd):
@@ -178,7 +198,9 @@ def _run(cmd):
 
 
 def silence_segments(wav, min_s=3.0, max_s=8.0):
-    if not (0 < min_s <= max_s):
+    import math
+    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+               for v in (min_s, max_s)) or not (0 < min_s <= max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
                         f"got min={min_s} max={max_s}")
     try:
@@ -374,7 +396,9 @@ def subtitle_segments(cues, min_s=3.0, max_s=8.0, max_gap_s=1.5,
     min_s and the next cue no longer fits. A short tail merges into
     the previous segment when it fits, else is dropped. Cues past
     `duration` (media length) are clipped/dropped."""
-    if not (0 < min_s <= max_s):
+    import math
+    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+               for v in (min_s, max_s)) or not (0 < min_s <= max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
                         f"got min={min_s} max={max_s}")
     pieces = []
@@ -424,35 +448,55 @@ def subtitle_segments(cues, min_s=3.0, max_s=8.0, max_gap_s=1.5,
 # separate clearly different voices in a supplied recording and keep
 # one speaker; it is NOT a substitute for listening -- similar voices,
 # music and overlap still need screening by ear (docs/CAPTURE.md).
+_MEL_BANKS = {}
+
+
+def _mel_bank(sr, frame):
+    """26-band mel filterbank 80 Hz..min(8 kHz, Nyquist), cached per
+    (sr, frame): rebuilding it per clip was pure waste in diarize."""
+    import numpy as np
+    key = (sr, frame)
+    bank = _MEL_BANKS.get(key)
+    if bank is None:
+        freqs = np.fft.rfftfreq(2 * frame, 1 / sr)
+        lo, hi = 80.0, min(8000.0, sr / 2)
+        mel = lambda f: 2595 * np.log10(1 + f / 700)
+        inv = lambda m: 700 * (10 ** (m / 2595) - 1)
+        points = inv(np.linspace(mel(lo), mel(hi), 28))
+        bank = np.zeros((26, len(freqs)), dtype=np.float32)
+        for i in range(26):
+            a, b, c = points[i], points[i + 1], points[i + 2]
+            bank[i] = np.clip(
+                np.minimum((freqs - a) / max(b - a, 1e-9),
+                           (c - freqs) / max(c - b, 1e-9)), 0, None)
+        _MEL_BANKS[key] = bank
+    return bank
+
+
 def speaker_embedding(path):
     """Mean+std log-mel spectrum of the voiced frames of one clip."""
     import numpy as np
     from scipy.io import wavfile
     from .audio import to_int16
-    sr, y = wavfile.read(str(path))
-    y = to_int16(y).astype(np.float64) / 32768.0
+    try:
+        sr, y = wavfile.read(str(path))
+    except Exception as e:
+        raise SoriError(f"could not read clip {path}: {e}")
+    if not sr or sr <= 0:
+        raise SoriError(f"clip {path} has invalid sample rate {sr!r}")
+    y = to_int16(y).astype(np.float32) / 32768.0
     frame = max(256, sr // 40)          # 25 ms
     hop = max(128, sr // 100)           # 10 ms
     if len(y) < frame:
         y = np.pad(y, (0, frame - len(y)))
-    starts = range(0, len(y) - frame + 1, hop)
-    frames = np.stack([y[s:s + frame] for s in starts])
-    frames = frames * np.hanning(frame)
+    # strided view instead of stacking a copy of every frame
+    n = 1 + (len(y) - frame) // hop
+    frames = np.lib.stride_tricks.as_strided(
+        y, shape=(n, frame),
+        strides=(y.strides[0] * hop, y.strides[0]))
+    frames = frames * np.hanning(frame).astype(np.float32)
     power = np.abs(np.fft.rfft(frames, n=2 * frame, axis=1)) ** 2
-    # mel filterbank, 26 bands 80 Hz..min(8 kHz, Nyquist)
-    nfft = 2 * frame
-    freqs = np.fft.rfftfreq(nfft, 1 / sr)
-    lo, hi = 80.0, min(8000.0, sr / 2)
-    mel = lambda f: 2595 * np.log10(1 + f / 700)
-    inv = lambda m: 700 * (10 ** (m / 2595) - 1)
-    points = inv(np.linspace(mel(lo), mel(hi), 28))
-    bank = np.zeros((26, len(freqs)))
-    for i in range(26):
-        a, b, c = points[i], points[i + 1], points[i + 2]
-        bank[i] = np.clip(np.minimum((freqs - a) / max(b - a, 1e-9),
-                                     (c - freqs) / max(c - b, 1e-9)),
-                          0, None)
-    logmel = np.log(power @ bank.T + 1e-10)
+    logmel = np.log(power @ _mel_bank(sr, frame).T + 1e-10)
     energy = 10 * np.log10(power.mean(axis=1) + 1e-12)
     voiced = logmel[energy > energy.max() - 40]
     if len(voiced) == 0:
@@ -468,36 +512,52 @@ def cluster_speakers(embeddings, n_speakers=0, threshold=0.80):
     n_speakers > 0: merge until that many clusters remain.
     n_speakers = 0: merge while the best pair similarity >= threshold.
     Returns one integer label per embedding (first-appearance order)."""
+    import math
+
     import numpy as np
-    if not (-1.0 <= threshold <= 1.0):
+    if not isinstance(threshold, (int, float)) \
+            or not math.isfinite(threshold) \
+            or not (-1.0 <= threshold <= 1.0):
         raise SoriError(f"diarize threshold must be in [-1, 1], "
-                        f"got {threshold}")
-    if n_speakers < 0:
-        raise SoriError(f"speakers must be >= 0, got {n_speakers}")
+                        f"got {threshold!r}")
+    if not isinstance(n_speakers, int) or isinstance(n_speakers, bool) \
+            or n_speakers < 0:
+        raise SoriError(f"speakers must be an integer >= 0, "
+                        f"got {n_speakers!r}")
     embs = [np.asarray(e, dtype=np.float64) for e in embeddings]
     if not embs:
         return []
+    if any(e.ndim != 1 or e.shape != embs[0].shape
+           or not np.isfinite(e).all() for e in embs):
+        raise SoriError("speaker embeddings must be finite vectors "
+                        "of one shared dimension")
+    # Pairwise cosine once, then Lance-Williams average-linkage
+    # updates: sim(A+B, C) is the size-weighted mean of sim(A, C) and
+    # sim(B, C), so no pair similarity is ever recomputed. The old
+    # sim() redid every dot product and norm for every cluster pair
+    # on every merge (O(n^3) Python-level work).
+    mat = np.stack(embs)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    unit = mat / (norms + 1e-12)
+    sim = unit @ unit.T
+    np.fill_diagonal(sim, -np.inf)
     clusters = [[i] for i in range(len(embs))]
-
-    def sim(a, b):
-        vals = [float(np.dot(embs[i], embs[j])
-                      / (np.linalg.norm(embs[i]) * np.linalg.norm(embs[j])
-                         + 1e-12))
-                for i in a for j in b]
-        return sum(vals) / len(vals)
-
     while len(clusters) > 1:
         if n_speakers and len(clusters) <= n_speakers:
             break
-        best, pair = None, None
-        for i in range(len(clusters)):
-            for j in range(i + 1, len(clusters)):
-                s = sim(clusters[i], clusters[j])
-                if best is None or s > best:
-                    best, pair = s, (i, j)
+        flat = int(np.argmax(sim))
+        i, j = divmod(flat, sim.shape[1])
+        if i > j:
+            i, j = j, i
+        best = float(sim[i, j])
         if not n_speakers and best < threshold:
             break
-        i, j = pair
+        ni, nj = len(clusters[i]), len(clusters[j])
+        merged = (ni * sim[i] + nj * sim[j]) / (ni + nj)
+        sim[i] = merged
+        sim[:, i] = merged
+        sim[i, i] = -np.inf
+        sim = np.delete(np.delete(sim, j, axis=0), j, axis=1)
         clusters[i] = clusters[i] + clusters[j]
         del clusters[j]
     labels = [0] * len(embs)
@@ -517,6 +577,9 @@ def diarize_clips(paths, durations, n_speakers=0, threshold=0.80,
     keep='largest' keeps speaker 0; keep=<int> keeps that rank.
     Report: [{speaker, clips, duration_s, kept}] in rank order.
     Also returns the speaker rank of every clip."""
+    if len(paths) != len(durations):
+        raise SoriError(f"diarize: {len(paths)} clips but "
+                        f"{len(durations)} durations")
     labels = cluster_speakers([speaker_embedding(p) for p in paths],
                               n_speakers=n_speakers, threshold=threshold)
     groups = {}
@@ -567,24 +630,50 @@ def import_audio(cfg, layout, source, language, start_index=1001,
     (most speech) or a rank; speakers=0 auto-detects by
     diarize_threshold. Rejected clips move to import-work/rejected/
     for inspection, never silently deleted."""
-    if not language:
+    if not language or not isinstance(language, str):
         raise SoriError("language is required")
-    if start_index < 1:
-        raise SoriError(f"start_index must be >= 1, got {start_index}")
+    if language not in cfg["languages"]:
+        raise SoriError(
+            f"language {language!r} not in config languages "
+            f"{cfg['languages']} (add it to character.yaml first; "
+            f"a typo here would poison the train list)")
+    if not isinstance(start_index, int) \
+            or isinstance(start_index, bool) or start_index < 1:
+        raise SoriError(f"start_index must be an integer >= 1, "
+                        f"got {start_index!r}")
     if separate and vocal_isolation_cmd:
         raise SoriError("choose --separate or --vocal-isolation-cmd, "
                         "not both")
     if transcribe and transcribe_cmd:
         raise SoriError("choose --transcribe or --transcribe-cmd, "
                         "not both")
-    if speakers < 0:
-        raise SoriError(f"speakers must be >= 0, got {speakers}")
-    if not (-1.0 <= diarize_threshold <= 1.0):
+    if transcribe not in (None, "whisper"):
+        raise SoriError(f"transcribe must be 'whisper', "
+                        f"got {transcribe!r}")
+    if not isinstance(speakers, int) or isinstance(speakers, bool) \
+            or speakers < 0:
+        raise SoriError(f"speakers must be an integer >= 0, "
+                        f"got {speakers!r}")
+    if keep_speaker != "largest":
+        try:
+            if int(keep_speaker) < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise SoriError(f"keep_speaker must be 'largest' or a "
+                            f"speaker rank >= 0, got {keep_speaker!r}")
+    import math
+    if not isinstance(diarize_threshold, (int, float)) \
+            or not math.isfinite(diarize_threshold) \
+            or not (-1.0 <= diarize_threshold <= 1.0):
         raise SoriError(f"diarize_threshold must be in [-1, 1], "
-                        f"got {diarize_threshold}")
-    if not (0 < segment_min_s <= segment_max_s):
+                        f"got {diarize_threshold!r}")
+    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+               for v in (segment_min_s, segment_max_s)) \
+            or not (0 < segment_min_s <= segment_max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
                         f"got min={segment_min_s} max={segment_max_s}")
+    if not isinstance(source, str) or not source:
+        raise SoriError(f"input source is required, got {source!r}")
     cues = parse_subtitles(subtitles) if subtitles else None
     if cues and (transcribe or transcribe_cmd):
         print("note: subtitles supply transcripts; transcription "
@@ -606,8 +695,8 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         mono = _separate_vocals(mono, work)
     elif vocal_isolation_cmd:
         vocals = work / "vocals.wav"
-        _run(shlex.split(vocal_isolation_cmd.format(input=mono,
-                                                    output=vocals)))
+        _run(_format_cmd(vocal_isolation_cmd, input=mono,
+                         output=vocals))
         if not vocals.is_file():
             raise SoriError("vocal isolation command produced no "
                             f"{vocals}")
@@ -655,7 +744,7 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         elif not text and transcribe_cmd:
             try:
                 r = subprocess.run(
-                    shlex.split(transcribe_cmd.format(input=out)),
+                    _format_cmd(transcribe_cmd, input=out),
                     capture_output=True, text=True)
             except OSError as e:
                 raise SoriError(f"transcribe command failed to start: {e}")
@@ -705,8 +794,11 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         else:
             todo.append(f"{e['out']}|{cfg['name']}|{language}|")
     if rows:
-        existing = (read_train_list(layout.import_list)
-                    if layout.import_list.is_file() else [])
+        try:
+            existing = (read_train_list(layout.import_list)
+                        if layout.import_list.is_file() else [])
+        except ValueError as e:
+            raise SoriError(str(e))
         seen = {r[0] for r in existing}
         write_train_list(layout.import_list,
                          existing + [r for r in rows if r[0] not in seen])
@@ -733,17 +825,23 @@ def preprocess(cfg, layout, list_path=None):
     from scipy.io import wavfile
     from .audio import to_int16
     pp = cfg["preprocess"]
+
+    def read_list(p):
+        try:
+            return read_train_list(p)
+        except ValueError as e:
+            raise SoriError(str(e))
     if list_path:
         src = Path(list_path)
         if not src.is_file():
             raise SoriError(f"missing {src}")
-        rows = read_train_list(src)
+        rows = read_list(src)
         src_label = str(src)
     else:
         rows, seen_paths = [], set()
         for candidate in (layout.raw_list, layout.import_list):
             if candidate.is_file():
-                for row in read_train_list(candidate):
+                for row in read_list(candidate):
                     if row[0] not in seen_paths:
                         seen_paths.add(row[0])
                         rows.append(row)
@@ -758,6 +856,23 @@ def preprocess(cfg, layout, list_path=None):
         raise SoriError(f"empty train list: {src_label}")
     layout.trim_wav.mkdir(parents=True, exist_ok=True)
     layout.reports.mkdir(parents=True, exist_ok=True)
+    # Stage trimmed clips beside the real set and move them in only
+    # after every clip succeeds: a failure halfway used to leave the
+    # old train.list pointing at a half-overwritten clip set.
+    import shutil
+    import tempfile
+    staging = Path(tempfile.mkdtemp(prefix=".trim-staging-",
+                                     dir=layout.trim_wav.parent))
+    try:
+        return _preprocess_staged(cfg, layout, rows, src_label, staging)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _preprocess_staged(cfg, layout, rows, src_label, staging):
+    from scipy.io import wavfile
+    from .audio import to_int16
+    pp = cfg["preprocess"]
     before, after, dur_b, dur_a, by_lang, out_rows = [], [], 0, 0, {}, []
     seen_names = set()
     for path, spk, lang, text in rows:
@@ -782,7 +897,7 @@ def preprocess(cfg, layout, list_path=None):
         if not ok:
             raise SoriError(f"all-silent clip: {path}")
         name = Path(path).name
-        wavfile.write(str(layout.trim_wav / name), SR, out)
+        wavfile.write(str(staging / name), SR, out)
         before.append(silence_ratio(y))
         after.append(silence_ratio(out))
         dur_b += len(y) / SR
@@ -792,6 +907,8 @@ def preprocess(cfg, layout, list_path=None):
         d["before_s"] += len(y) / SR
         d["after_s"] += len(out) / SR
         out_rows.append([str(layout.trim_wav / name), spk, lang, text])
+    for staged in staging.iterdir():
+        staged.replace(layout.trim_wav / staged.name)
     write_train_list(layout.trim_list, out_rows)
     summary = {
         "clips": len(rows),

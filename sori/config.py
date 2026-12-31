@@ -146,6 +146,12 @@ def parse_yaml(text):
             if val == "":
                 if pos < len(lines) and lines[pos][0] > indent:
                     out[key] = parse_block(lines[pos][0])
+                elif pos < len(lines) and lines[pos][0] == indent \
+                        and lines[pos][1].startswith("- "):
+                    # YAML allows block lists at the key's own indent:
+                    #   languages:
+                    #   - ko
+                    out[key] = parse_block(indent)
                 else:
                     out[key] = {}
             else:
@@ -192,7 +198,11 @@ def _scalar(v):
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
         body = v[1:-1]
         if v[0] == '"':
-            body = body.replace('\\"', '"').replace("\\\\", "\\")
+            body = body.replace("\\\\", "\x00").replace('\\"', '"') \
+                .replace("\\n", "\n").replace("\\t", "\t") \
+                .replace("\x00", "\\")
+        else:
+            body = body.replace("''", "'")  # YAML single-quote escape
         return body
     if v.lower() in ("true", "false"):
         return v.lower() == "true"
@@ -228,8 +238,23 @@ def _fmt_scalar(v):
         return "true" if v else "false"
     if v is None:
         return ""
-    if isinstance(v, str) and (v == "" or any(c in v for c in ":#[]{}'\"")):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(v, str):
+        # Quote anything _scalar would read back as another type or
+        # value ("123", "true", "~", leading/trailing space, "- x"):
+        # dump->parse must round-trip, it silently changed types.
+        needs = (v == "" or v != v.strip()
+                 or v.lower() in ("true", "false", "null", "~", "none")
+                 or v.startswith(("- ", "#", "[", "{", '"', "'"))
+                 or any(c in v for c in ":#[]{}'\"\n\t"))
+        if not needs:
+            try:
+                float(v)
+                needs = True
+            except ValueError:
+                pass
+        if needs:
+            return '"' + v.replace("\\", "\\\\").replace('"', '\\"') \
+                .replace("\n", "\\n").replace("\t", "\\t") + '"'
     return str(v)
 
 
@@ -248,9 +273,19 @@ def _merge(defaults, user, path=""):
             # open-ended map: references by language (audition is NOT
             # open-ended; its sub-maps are handled below)
             if key == "references" and defaults[key]:
-                out[key] = {lang: _merge(defaults[key].get(
-                    lang, next(iter(defaults[key].values()))), sub,
-                    f"{dotted}.{lang}") for lang, sub in val.items()}
+                # merge over defaults like every other section: a
+                # partial references block (only ko edited) must not
+                # silently drop the zh default and then fail validation
+                merged = copy.deepcopy(defaults[key])
+                for lang, sub in val.items():
+                    if not isinstance(sub, dict):
+                        raise ConfigError(
+                            f"{dotted}.{lang} must be a mapping, "
+                            f"got {sub!r}")
+                    merged[lang] = _merge(defaults[key].get(
+                        lang, next(iter(defaults[key].values()))), sub,
+                        f"{dotted}.{lang}")
+                out[key] = merged
             elif set(defaults[key]) and all(
                     isinstance(v, (str, list)) for v in defaults[key].values()) \
                     and key in ("sentences", "originals", "heldout", "modes", "combos"):
@@ -269,7 +304,11 @@ def _is_int(v):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    # NaN/inf must fail: range checks like `x < 0` are False for NaN,
+    # so clause_pause_s/head_s/metrics targets used to accept them
+    import math
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v)
 
 
 def validate(cfg):
@@ -279,16 +318,32 @@ def validate(cfg):
     in character.yaml produces a readable message, not a traceback.
     """
     p = []
-    if not cfg.get("name") or not isinstance(cfg.get("name"), str):
-        p.append("name is required (character folder name)")
+    if not cfg.get("name") or not isinstance(cfg.get("name"), str) \
+            or not _NAME_RE.match(cfg.get("name") or ""):
+        p.append("name is required and must use letters, digits, "
+                 "'-' or '_' (character folder name)")
     langs = cfg.get("languages")
     if not isinstance(langs, list) or not langs \
-            or not all(isinstance(x, str) and x for x in langs):
-        p.append("languages must be a non-empty list, e.g. [ko, zh]")
-        langs = []
+            or not all(isinstance(x, str)
+                       and re.match(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]+)?$", x)
+                       for x in langs):
+        p.append("languages must be a non-empty list of language "
+                 "codes, e.g. [ko, zh]")
+        langs = [x for x in langs if isinstance(x, str)] \
+            if isinstance(langs, list) else []
     if len(set(langs)) != len(langs):
         p.append(f"languages has duplicates: {langs}")
     refs = cfg.get("references") or {}
+    if isinstance(refs, dict):
+        # every reference entry, not only configured languages: the
+        # fallback in evaluate._reference can pick any of them, and a
+        # non-string path/text crashes far downstream
+        for lang, ref in refs.items():
+            if not isinstance(ref, dict) \
+                    or not isinstance(ref.get("path"), str) \
+                    or not isinstance(ref.get("text"), str):
+                p.append(f"references.{lang} must have string path "
+                         f"and text, got {ref!r}")
     for lang in langs:
         ref = refs.get(lang) if isinstance(refs, dict) else None
         if not isinstance(ref, dict) or not ref.get("path"):
@@ -304,6 +359,10 @@ def validate(cfg):
         p.append("hosts.train.host is required when kind is 'ssh' "
                  "(SSH alias/hostname you control; stays local)")
     t = cfg.get("training") or {}
+    if t.get("base_model") != "v2ProPlus":
+        p.append(f"training.base_model must be 'v2ProPlus' (the only "
+                 f"supported base; other values were silently ignored), "
+                 f"got {t.get('base_model')!r}")
     for k in ("s2_epochs", "s1_epochs", "batch_size"):
         if not _is_int(t.get(k)) or t[k] <= 0:
             p.append(f"training.{k} must be a positive integer, got {t.get(k)!r}")
@@ -463,14 +522,27 @@ def load_character(name, root=None):
     """Return (config dict with defaults applied, Layout)."""
     base = Path(root) if root else character_dir(name)
     layout = Layout(base)
-    if layout.config.is_file():
-        raw = parse_yaml(layout.config.read_text(encoding="utf-8"))
-    elif layout.legacy_config.is_file():
-        raw = _legacy_to_schema(
-            parse_yaml(layout.legacy_config.read_text(encoding="utf-8")), name)
-    else:
+    try:
+        if layout.config.is_file():
+            raw = parse_yaml(layout.config.read_text(encoding="utf-8"))
+        elif layout.legacy_config.is_file():
+            legacy = parse_yaml(
+                layout.legacy_config.read_text(encoding="utf-8"))
+            if not isinstance(legacy, dict):
+                raise ConfigError(
+                    f"{layout.legacy_config} must be a mapping of "
+                    f"config keys, got {type(legacy).__name__}")
+            raw = _legacy_to_schema(legacy, name)
+        else:
+            raise ConfigError(
+                f"no character.yaml in {base}. "
+                f"Run: sori init-character {name}")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"config in {base} is not UTF-8 text: {e}")
+    if not isinstance(raw, dict):
         raise ConfigError(
-            f"no character.yaml in {base}. Run: sori init-character {name}")
+            f"{layout.config} must be a mapping of config keys, "
+            f"got {type(raw).__name__}")
     raw.setdefault("name", name)
     cfg = _merge(DEFAULTS, raw)
     problems = validate(cfg)

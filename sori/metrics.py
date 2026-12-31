@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 from scipy.io import wavfile
 
-from .audio import (articulation_cps, char_count, f0_stats, silence_ratio,
-                    speech_rate_cps, to_int16, voiced_seconds)
+from .audio import char_count, f0_stats, silence_stats, to_int16
+from .errors import SoriError
 
 
 def score_clip(path, text, original=None):
@@ -21,19 +21,27 @@ def score_clip(path, text, original=None):
     words behind long pauses keeps speech rate normal, and inflated
     pauses keep articulation normal. Compare both against the
     original. Sample rate and dtype come from the file itself."""
-    sr, y = wavfile.read(path)
+    if text is not None and not isinstance(text, str):
+        raise SoriError(f"score text must be a string, got {text!r}")
+    try:
+        sr, y = wavfile.read(path)
+    except Exception as e:
+        raise SoriError(f"could not read clip {path}: {e}")
+    if not sr or sr <= 0:
+        raise SoriError(f"clip {path} has invalid sample rate {sr!r}")
     y = to_int16(y)
-    dur = len(y) / sr if sr else 0.0
-    voiced = voiced_seconds(y, sr=sr)
+    dur = len(y) / sr
+    # one frame pass for ratio + voiced (was three: ratio, voiced,
+    # and articulation each re-ran frame_silence)
+    ratio, voiced = silence_stats(y, sr=sr)
+    chars = char_count(text)
     out = {"duration_s": round(dur, 2),
            "voiced_s": round(voiced, 2),
            "pause_s": round(max(dur - voiced, 0.0), 2),
-           "chars": char_count(text),
-           "silence_ratio": round(silence_ratio(y, sr=sr), 3),
-           "articulation_cps": round(
-               articulation_cps(y, text, sr=sr), 2),
-           "speech_rate_cps": round(
-               speech_rate_cps(y, text, sr=sr), 2),
+           "chars": chars,
+           "silence_ratio": round(ratio, 3),
+           "articulation_cps": round(chars / voiced, 2) if voiced else 0.0,
+           "speech_rate_cps": round(chars / dur, 2) if dur else 0.0,
            "f0": f0_stats(path)}
     if original:
         out["cosine_vs_original"] = speaker_cosine(path, original)
@@ -59,13 +67,17 @@ def speaker_cosine(path_a, path_b, sv_ckpt=None):
         if _EMBEDDER is None or _EMBEDDER_CKPT != str(sv_ckpt):
             # cache is keyed by checkpoint: a second sv_ckpt must not
             # silently reuse the first model
-            sys.path.insert(0, str(Path(sv_ckpt).parents[3]))
+            root = str(Path(sv_ckpt).parents[3])
+            if root not in sys.path:
+                sys.path.insert(0, root)
             from GPT_SoVITS.sv import ERes2NetV2  # noqa: F401
             _EMBEDDER = ERes2NetV2(sv_ckpt)
             _EMBEDDER_CKPT = str(sv_ckpt)
         emb = []
         for p in (path_a, path_b):
             wav, sr = torchaudio.load(str(p))
+            if wav.ndim > 1 and wav.shape[0] > 1:
+                wav = wav.mean(dim=0, keepdim=True)  # embedder is mono
             if sr != 16000:
                 wav = torchaudio.functional.resample(wav, sr, 16000)
             emb.append(_EMBEDDER(wav))
@@ -75,11 +87,17 @@ def speaker_cosine(path_a, path_b, sv_ckpt=None):
         return None  # model/clip unavailable: metric unknown, not fatal
 
 
-def naturalness(path):
-    """Proxies vs robotic speech: F0 width (semitones p10-p90),
-    contour smoothness, pause pattern. Compare against the original;
-    flat F0 / uniform pauses / abrupt endings are red flags."""
-    f0 = f0_stats(path)
+_UNSET = object()
+
+
+def naturalness(path, f0=_UNSET):
+    """F0-width proxy vs robotic speech: median + width (semitones
+    p10-p90). Compare against the original; flat F0 is a red flag.
+    Pass f0=score_clip(...)["f0"] to reuse it -- YIN is the expensive
+    part of scoring and sweep/audition/score used to run it twice
+    per clip (once in score_clip, once here)."""
+    if f0 is _UNSET:
+        f0 = f0_stats(path)
     if not f0:
         return None
     width = 12 * np.log2(f0["p90"] / f0["p10"]) if f0["p10"] > 0 else 0
@@ -89,7 +107,11 @@ def naturalness(path):
 
 def pareto(rows, x="articulation_error_pct", y="cosine"):
     """Non-dominated rows: lower x better, higher y better."""
-    rows = [r for r in rows if r.get(x) is not None and r.get(y) is not None]
+    import math
+    rows = [r for r in rows
+            if isinstance(r.get(x), (int, float))
+            and isinstance(r.get(y), (int, float))
+            and math.isfinite(r[x]) and math.isfinite(r[y])]
     front = []
     for r in rows:
         dominated = any(o is not r and o[x] <= r[x] and o[y] >= r[y]
@@ -101,6 +123,9 @@ def pareto(rows, x="articulation_error_pct", y="cosine"):
 
 def rate_error_pct(value, original_value):
     """Signed % error of a rate vs the original; None when undefined."""
-    if not value or not original_value:
+    import math
+    if not value or not original_value \
+            or not math.isfinite(value) \
+            or not math.isfinite(original_value):
         return None
     return round(100 * (value / original_value - 1), 1)

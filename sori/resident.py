@@ -30,6 +30,16 @@ def _check_port(port):
     return port
 
 
+def _check_idle(idle_timeout_s):
+    import math
+    if not isinstance(idle_timeout_s, (int, float)) \
+            or isinstance(idle_timeout_s, bool) \
+            or not math.isfinite(idle_timeout_s) or idle_timeout_s < 0:
+        raise SoriError(f"idle_timeout_s must be a number >= 0, "
+                        f"got {idle_timeout_s!r}")
+    return idle_timeout_s
+
+
 class ResidentEngine:
     """Caches one loaded TTS model keyed by (dir, s1, s2, device)."""
 
@@ -52,9 +62,19 @@ class ResidentEngine:
 
     def key_for(self, cfg, layout, device):
         g = cfg["generation"]
+
+        def sig(rel):
+            # path alone is not enough: retraining overwrites the same
+            # weights filename, and a resident server keyed only by
+            # path would keep serving the old voice forever
+            p = layout.resolve(rel)
+            try:
+                st = p.stat()
+                return (str(p), st.st_size, st.st_mtime_ns)
+            except OSError:
+                return (str(p), None, None)
         return (str(cfg["paths"]["gptsovits_dir"]),
-                str(layout.resolve(g["s1_weights"])),
-                str(layout.resolve(g["s2_weights"])), device)
+                sig(g["s1_weights"]), sig(g["s2_weights"]), device)
 
     def generate(self, cfg, layout, text, language, device=None):
         """Return (sr, samples, stats). Reloads only on weight change."""
@@ -115,9 +135,7 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
     Replies one JSON line. {"ping":true} -> {"ok":true,"pong":true}.
     Exits after idle_timeout_s without a request (0 = never)."""
     _check_port(port)
-    if idle_timeout_s is None or idle_timeout_s < 0:
-        raise SoriError(f"idle_timeout_s must be >= 0, "
-                        f"got {idle_timeout_s!r}")
+    _check_idle(idle_timeout_s)
     engine = engine or ResidentEngine()
     handler = handler or (lambda req: _handle(engine, req))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -187,6 +205,10 @@ def request(req, port=DEFAULT_PORT, timeout=600):
     """One JSON-lines request. Connection errors stay OSError (callers
     probe with them); a malformed reply is a SoriError."""
     _check_port(port)
+    if not isinstance(timeout, (int, float)) \
+            or isinstance(timeout, bool) or timeout <= 0:
+        raise SoriError(f"timeout must be a positive number, "
+                        f"got {timeout!r}")
     with socket.create_connection(("127.0.0.1", port),
                                   timeout=timeout) as s:
         s.sendall((json.dumps(req) + "\n").encode("utf-8"))
@@ -217,6 +239,9 @@ def ensure_server(port=DEFAULT_PORT,
                   idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S, wait_s=30):
     """Start `sori serve` detached if nothing answers on the port."""
     _check_port(port)
+    _check_idle(idle_timeout_s)  # else the spawned server dies at once
+    if not isinstance(wait_s, (int, float)) or wait_s <= 0:
+        raise SoriError(f"wait_s must be positive, got {wait_s!r}")
     try:
         if request({"ping": True}, port=port, timeout=2).get("pong"):
             return False

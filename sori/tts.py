@@ -27,6 +27,8 @@ def _patch_torchaudio_load():
         import torchaudio
     except ImportError:
         return
+    if getattr(torchaudio.load, "_sori_patched", False):
+        return  # load_tts is called per reload; wrappers must not stack
     orig = torchaudio.load
 
     def load(uri, *args, **kw):
@@ -39,6 +41,7 @@ def _patch_torchaudio_load():
                                always_2d=True)
             return torch.from_numpy(data.T.copy()), sr
 
+    load._sori_patched = True
     torchaudio.load = load
 
 
@@ -46,9 +49,19 @@ def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
     _patch_torchaudio_load()
     import os
     import sys
-    gptsovits_dir = Path(gptsovits_dir)
-    sys.path.insert(0, str(gptsovits_dir))
-    sys.path.insert(0, str(gptsovits_dir / "GPT_SoVITS"))
+    # Resolve against the caller's cwd BEFORE chdir: a relative
+    # checkout/weights path would otherwise re-resolve inside the
+    # checkout (bert path, _gen's later chdir) and point nowhere.
+    gptsovits_dir = Path(gptsovits_dir).expanduser().resolve()
+    s1_weights = Path(s1_weights).expanduser()
+    s2_weights = Path(s2_weights).expanduser()
+    if not s1_weights.is_absolute():
+        s1_weights = (Path.cwd() / s1_weights).resolve()
+    if not s2_weights.is_absolute():
+        s2_weights = (Path.cwd() / s2_weights).resolve()
+    for p in (str(gptsovits_dir), str(gptsovits_dir / "GPT_SoVITS")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
     # Upstream sv.py builds sys.path from os.getcwd() at import time
     # (GPT_SoVITS/eres2net) and resolves pretrained paths relative to
     # cwd, so import AND construction must run inside the checkout.
@@ -91,7 +104,6 @@ def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,
          temperature=0.8, top_k=15, top_p=1.0, seed=123,
          repetition_penalty=1.35):
     import os
-    chunks, sr = [], None
     cwd = os.getcwd()
     gdir = getattr(tts, "_sori_gptsovits_dir", None)
     if gdir:
@@ -121,7 +133,12 @@ def _gen_in_cwd(tts, text, lang, ref_wav, ref_text, ref_lang,
 
 
 def _trim_edges(y, thresh=0.01):
-    idx = np.where(np.abs(y) > thresh * np.abs(y).max())[0]
+    y = np.asarray(y)
+    if len(y) == 0:
+        return y
+    # float32 abs: int16 abs(-32768) overflows back to negative
+    mag = np.abs(y.astype(np.float32))
+    idx = np.where(mag > thresh * mag.max())[0]
     return y[idx[0]:idx[-1] + 1] if len(idx) else y
 
 
@@ -135,6 +152,16 @@ def generate(tts, text, lang, ref_wav, ref_text, ref_lang, mode=None,
     """Return (sr, samples). mode 'clause' (default for ko) assembles
     clause by clause; 'whole' (default for zh) is whole-sentence cut5.
     Config generation.modes overrides per language."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("generate text must be a non-empty string")
+    if mode not in (None, "clause", "whole"):
+        raise ValueError(f"mode must be 'clause' or 'whole', got {mode!r}")
+    import math
+    if not isinstance(clause_pause_s, (int, float)) \
+            or isinstance(clause_pause_s, bool) \
+            or not math.isfinite(clause_pause_s) or clause_pause_s < 0:
+        raise ValueError(f"clause_pause_s must be a non-negative "
+                         f"number, got {clause_pause_s!r}")
     if mode is None:
         mode = "clause" if lang == "ko" else "whole"
     clauses = split_clauses(text)
@@ -157,5 +184,9 @@ def generate(tts, text, lang, ref_wav, ref_text, ref_lang, mode=None,
 
 
 def save_wav(path, sr, y):
+    if not sr or sr <= 0:
+        raise ValueError(f"cannot save wav with sample rate {sr!r}")
+    if y is None or len(y) == 0:
+        raise ValueError("cannot save empty audio")
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     wavfile.write(str(path), sr, y)

@@ -804,6 +804,264 @@ def test_tts_gen_chdirs_into_checkout():
         assert os.getcwd() == before
 
 
+def test_audit_034_audio_and_config():
+    import copy
+    from sori.audio import (frame_silence, is_valid_clip, read_train_list,
+                            to_int16, trim_clip)
+    from sori.config import _merge, dump_yaml
+    from sori.errors import SoriError
+    # unsigned/int8/float dtype normalization (uint32 centre, int8 scale)
+    assert to_int16(np.array([0, 2 ** 31, 2 ** 32 - 1],
+                             dtype=np.uint32)).tolist() == \
+        [-32768, 0, 32767]
+    assert to_int16(np.array([-128, 0, 127], dtype=np.int8)).tolist() == \
+        [-32768, 0, 32512]
+    assert to_int16(np.array([np.nan, np.inf, -np.inf],
+                             dtype=np.float32)).tolist() == \
+        [0, 32767, -32767]
+    # fast PCM clip validation agrees with the probe rules
+    with tempfile.TemporaryDirectory() as td:
+        good = Path(td) / "good.wav"
+        wavfile.write(str(good), 32000, _voice(150, 1))
+        assert is_valid_clip(good)
+        silent = Path(td) / "silent.wav"
+        wavfile.write(str(silent), 32000, np.zeros(32000, np.int16))
+        assert not is_valid_clip(silent)
+        wrong_sr = Path(td) / "sr.wav"
+        wavfile.write(str(wrong_sr), 16000, _voice(150, 1, sr=16000))
+        assert not is_valid_clip(wrong_sr)
+        stereo = Path(td) / "stereo.wav"
+        wavfile.write(str(stereo), 32000,
+                      np.stack([_voice(150, 1)] * 2, axis=1))
+        assert not is_valid_clip(stereo)
+        # backup: a pre-existing SHA256SUMS.txt must not self-invalidate
+        src = Path(td) / "src"
+        src.mkdir()
+        (src / "SHA256SUMS.txt").write_text("stale\n", encoding="utf-8")
+        (src / "a.txt").write_text("hi", encoding="utf-8")
+        assert backup_create(src, Path(td) / "dst") == 0
+        # train list: BOM tolerated, empty fields rejected
+        lst = Path(td) / "t.list"
+        lst.write_bytes(b"\xef\xbb\xbfx.wav|demo|ko|hello\n")
+        assert read_train_list(lst)[0][0] == "x.wav"
+        lst.write_text("x.wav|demo|ko|\n", encoding="utf-8")
+        try:
+            read_train_list(lst)
+            raise AssertionError("empty text accepted")
+        except ValueError:
+            pass
+    # frame_silence mask unchanged by the mean-square rewrite
+    y = np.concatenate([_voice(150, 1), np.zeros(32000, np.int16)])
+    sil = frame_silence(y)
+    assert not sil[:90].any() and sil[110:].all()
+    try:
+        trim_clip(y, head_s=float("nan"))
+        raise AssertionError("nan trim accepted")
+    except ValueError:
+        pass
+    # YAML: same-indent block list, scalar-looking strings round-trip
+    assert parse_yaml("languages:\n- ko\n- zh\n") == \
+        {"languages": ["ko", "zh"]}
+    for s in ("123", "true", "~", "1.5", " lead", "trail ", "- x"):
+        data = {"k": s}
+        assert parse_yaml("\n".join(dump_yaml(data))) == data, s
+    # partial references merge keeps the other language's default
+    merged = _merge(DEFAULTS, {"references": {"ko": {"text": "x"}}})
+    assert set(merged["references"]) == {"ko", "zh"}
+    # NaN/inf never validate; bad name/base_model rejected
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["name"] = "demo"
+    for ref in cfg["references"].values():
+        ref["text"] = "spoken"
+    assert validate(cfg) == []
+    for section, key, value in (
+            ("generation", "clause_pause_s", float("nan")),
+            ("preprocess", "head_s", float("inf")),
+            ("metrics", "f0_error_pct_max", float("nan")),
+            ("training", "base_model", "v2")):
+        bad = copy.deepcopy(cfg)
+        bad[section][key] = value
+        assert validate(bad), (section, key)
+    bad = copy.deepcopy(cfg)
+    bad["name"] = "../evil"
+    assert validate(bad)
+    # top-level non-mapping config is a clean ConfigError
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td) / "demo"
+        base.mkdir()
+        (base / "character.yaml").write_text("- a\n- b\n",
+                                            encoding="utf-8")
+        try:
+            load_character("demo", root=base)
+            raise AssertionError("list config accepted")
+        except ConfigError:
+            pass
+    assert SoriError is not None
+
+
+def test_audit_034_evaluate_remote_resident():
+    from sori import evaluate, remote
+    from sori.errors import SoriError
+    from sori.resident import ResidentEngine
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        # audition label traversal / empty sentences / bad params all
+        # fail before any model load
+        for kwargs in ({"label": "../evil", "s1": "a", "s2": "b"},
+                       {"label": "A", "s1": "a", "s2": "b",
+                        "temperature": 0},
+                       {"label": "A", "s1": "a", "s2": "b",
+                        "device": "gpu"}):
+            try:
+                evaluate.audition(cfg, layout, **kwargs)
+                raise AssertionError(f"bad audition {kwargs}")
+            except SoriError:
+                pass
+        cfg["audition"]["sentences"] = {"ko": "", "zh": ""}
+        try:
+            evaluate.audition(cfg, layout, "A", "a", "b")
+            raise AssertionError("empty audition accepted")
+        except SoriError:
+            pass
+        # score: corrupt wav, manifest escape, missing sv ckpt
+        d = Path(td) / "score"
+        d.mkdir()
+        (d / "a-ko.wav").write_bytes(b"not a wav" * 200)
+        try:
+            evaluate.score_dir(d, out=str(d / "s.json"))
+            raise AssertionError("corrupt wav scored")
+        except SoriError:
+            pass
+        wavfile.write(str(d / "a-ko.wav"), 32000, _voice(150, 1))
+        man = d / "m.json"
+        man.write_text(json.dumps(
+            {"files": [{"path": "../outside.wav", "lang": "ko"}]}),
+            encoding="utf-8")
+        try:
+            evaluate.score_dir(d, manifest_path=man,
+                               out=str(d / "s.json"))
+            raise AssertionError("manifest escape accepted")
+        except SoriError:
+            pass
+        try:
+            evaluate.score_dir(d, sv_ckpt=str(d / "nope.ckpt"),
+                               out=str(d / "s.json"))
+            raise AssertionError("missing sv ckpt accepted")
+        except SoriError:
+            pass
+        # naturalness reuses a supplied f0 (no second YIN pass)
+        from sori.metrics import naturalness
+        nat = naturalness(d / "a-ko.wav",
+                          f0={"median": 150.0, "p10": 100.0,
+                              "p90": 200.0})
+        assert nat["f0_median"] == 150.0
+        assert naturalness(d / "a-ko.wav", f0=None) is None
+        # resident: replacing weights in place reloads the model
+        cfg2, layout2 = _demo_cfg_layout(str(Path(td) / "second"))
+        w = layout2.resolve(cfg2["generation"]["s1_weights"])
+        w.parent.mkdir(parents=True, exist_ok=True)
+        w.write_bytes(b"v1")
+        loads = []
+        engine = ResidentEngine(
+            loader=lambda c, l, dev: loads.append(1) or object(),
+            renderer=lambda c, l, t, text, lang: (
+                32000, np.zeros(3200, np.int16)))
+        engine.generate(cfg2, layout2, "hi", "ko")
+        w.write_bytes(b"v2-longer-weights")
+        engine.generate(cfg2, layout2, "hi", "ko")
+        assert len(loads) == 2
+        # remote: dry-run validates stages; dash host rejected
+        try:
+            remote.train(cfg2, layout2, execute=False,
+                         stages=["bogus"])
+            raise AssertionError("dry-run bogus stage accepted")
+        except SoriError:
+            pass
+        bad = {"hosts": {"train": {
+            "kind": "ssh", "host": "-oProxyCommand=id", "user": "",
+            "remote_dir": "C:/x", "ssh_options": "",
+            "venv_python": "py"}}}
+        try:
+            remote.Remote(bad, execute=False)
+            raise AssertionError("option-injection host accepted")
+        except SoriError:
+            pass
+        bad["hosts"]["train"]["host"] = "pc"
+        bad["hosts"]["train"]["ssh_options"] = '"unbalanced'
+        try:
+            remote.Remote(bad, execute=False)
+            raise AssertionError("unbalanced ssh_options accepted")
+        except SoriError:
+            pass
+        # pc_config carries checkpoints for the runner interval
+        pc = remote.pc_config(cfg2, layout2, "demo600")
+        assert pc["s2_checkpoints"] == [2, 4, 6]
+        assert pc["s1_checkpoints"] == [5, 10, 15]
+
+
+def test_audit_034_dataset_and_runner():
+    from sori import dataset
+    from sori.errors import SoriError
+    from sori.pcrunner import Runner, _save_interval
+    assert _save_interval([2, 4, 6], 2) == 2
+    assert _save_interval([4, 6], 2) == 2
+    assert _save_interval([5, 15], 5) == 5
+    assert _save_interval(None, 5) == 5
+    runner = Runner({"base_dir": "/tmp/x", "data_dir": "d",
+                     "exp_name": "demo600",
+                     "s2_checkpoints": [3, 6],
+                     "s1_checkpoints": [10, 20]})
+    assert runner.s2_save_every == 3 and runner.s1_save_every == 10
+    try:
+        Runner({"base_dir": "/tmp/x", "data_dir": "d",
+                "exp_name": "demo600", "s2_epochs": "six"})
+        raise AssertionError("bad pc config accepted")
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        # import guards: unknown language, bad transcribe/keep values
+        for kwargs in ({"language": "fr"},
+                       {"language": "ko", "transcribe": "bogus"},
+                       {"language": "ko", "keep_speaker": "bogus"},
+                       {"language": "ko", "segment_max_s": float("inf")}):
+            try:
+                dataset.import_audio(cfg, layout, "x.wav", **kwargs)
+                raise AssertionError(f"bad import {kwargs}")
+            except SoriError:
+                pass
+        # preprocess failure leaves the previous trim set untouched
+        layout.raw_wav.mkdir(parents=True, exist_ok=True)
+        good = layout.raw_wav / "clip_001.wav"
+        wavfile.write(str(good), 32000, _voice(150, 2))
+        layout.raw_list.write_text(f"{good}|demo|ko|hello there\n",
+                                   encoding="utf-8")
+        dataset.preprocess(cfg, layout)
+        before = (layout.trim_wav / "clip_001.wav").read_bytes()
+        silent = layout.raw_wav / "clip_002.wav"
+        wavfile.write(str(silent), 32000, np.zeros(32000, np.int16))
+        layout.raw_list.write_text(
+            f"{good}|demo|ko|hello there\n"
+            f"{silent}|demo|ko|silent clip\n", encoding="utf-8")
+        try:
+            dataset.preprocess(cfg, layout)
+            raise AssertionError("silent clip preprocessed")
+        except SoriError:
+            pass
+        assert (layout.trim_wav / "clip_001.wav").read_bytes() == before
+        assert len(layout.trim_list.read_text(
+            encoding="utf-8").splitlines()) == 1
+        # clustering still separates the synthetic voices
+        embs = [np.array([1.0, 0]), np.array([0.99, 0.1]),
+                np.array([0.0, 1.0]), np.array([0.1, 0.99])]
+        assert dataset.cluster_speakers(embs) == [0, 0, 1, 1]
+        try:
+            dataset.cluster_speakers([np.array([np.nan, 0])])
+            raise AssertionError("nan embedding accepted")
+        except SoriError:
+            pass
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

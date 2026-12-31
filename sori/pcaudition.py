@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PC-side audition generation (called by pc_runner.py audition stage).
+"""PC-side audition generation (called by pcrunner.py audition stage).
 
 Reads a job JSON: checkpoint combos (s1 epoch, s2 epoch), fixed sentences
 per language, reference clips + texts, held-out sentences. Korean gets
@@ -28,8 +28,10 @@ from sori.tts import generate, load_tts  # noqa: E402
 
 
 def find_s2(exp, epoch):
+    # newest by mtime: lexical sort picks _s999 over _s1000
     hits = sorted(Path.cwd().glob(
-        f"SoVITS_weights_v2ProPlus/{exp}_e{epoch}_*.pth"))
+        f"SoVITS_weights_v2ProPlus/{exp}_e{epoch}_*.pth"),
+        key=lambda p: p.stat().st_mtime)
     if not hits:
         raise FileNotFoundError(
             f"s2 e{epoch} weights not found for {exp} in "
@@ -46,7 +48,28 @@ def main():
         job = json.loads(Path(args.job).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         ap.error(f"cannot read audition job {args.job}: {e}")
+    if not isinstance(job, dict):
+        ap.error("audition job must be a JSON object")
+    for key in ("exp", "audition", "out_dir", "data_dir", "combos"):
+        if key not in job:
+            ap.error(f"audition job missing key {key!r}")
     exp, aud = job["exp"], job["audition"]
+    if not isinstance(aud, dict) or not isinstance(
+            aud.get("sentences"), dict) or not aud["sentences"]:
+        ap.error("audition job needs audition.sentences per language")
+    if not isinstance(job["combos"], dict) or not job["combos"]:
+        ap.error("audition job combos must be a non-empty object")
+    for name, combo in job["combos"].items():
+        if not isinstance(combo, (list, tuple)) or len(combo) != 2 \
+                or not all(isinstance(v, int) and v > 0
+                           for v in combo):
+            ap.error(f"combo {name!r} must be [s1_epoch, s2_epoch], "
+                     f"got {combo!r}")
+    for lang, spec in aud["sentences"].items():
+        if not isinstance(spec, dict) or not all(
+                spec.get(k) for k in ("text", "ref_wav", "ref_text")):
+            ap.error(f"audition sentence {lang!r} needs text, "
+                     f"ref_wav and ref_text")
     out = Path(job["out_dir"])
     out.mkdir(parents=True, exist_ok=True)
     data = Path(job["data_dir"])
@@ -54,39 +77,49 @@ def main():
                                 "seed": 123})
 
     def save(name, sr, y):
+        if not sr:
+            raise ValueError(f"generation returned no sample rate "
+                             f"for {name}")
         wavfile.write(str(out / name), sr, y)
         print("wrote", name, round(len(y) / sr, 2), "s", flush=True)
 
+    tts, loaded = None, None
     for name, (s1e, s2e) in job["combos"].items():
-        tts = load_tts(Path.cwd(),
-                       f"GPT_weights_v2ProPlus/{exp}-e{s1e}.ckpt",
-                       find_s2(exp, s2e), device="cuda")
+        if loaded != (s1e, s2e):  # combos can share checkpoint pairs
+            tts = load_tts(Path.cwd(),
+                           f"GPT_weights_v2ProPlus/{exp}-e{s1e}.ckpt",
+                           find_s2(exp, s2e), device="cuda")
+            loaded = (s1e, s2e)
         for lang, spec in aud["sentences"].items():
             ref = data / spec["ref_wav"]
+            # explicit mode: generate() defaults ko to clause assembly,
+            # so "-whole.wav" used to be clause-assembled too and the
+            # whole/clause A/B compared a render against itself
             sr, y = generate(tts, spec["text"], lang, ref,
                              spec["ref_text"], spec.get("ref_lang", lang),
-                             **params)
+                             mode="whole", **params)
             save(f"{name}-{lang}-whole.wav", sr, y)
             if lang == "ko" and spec.get("clauses"):
-                # tts.generate already clause-assembles multi-sentence ko;
-                # explicit clause list forces the same path per clause set
                 text = " ".join(spec["clauses"])
                 sr, y = generate(tts, text, lang, ref, spec["ref_text"],
-                                 spec.get("ref_lang", lang), **params)
+                                 spec.get("ref_lang", lang),
+                                 mode="clause", **params)
                 save(f"{name}-{lang}-clause.wav", sr, y)
-        for i, text in enumerate(aud.get("heldout_ko", []), 1):
-            if name != aud.get("heldout_combo", "A"):
-                break
-            spec = aud["sentences"]["ko"]
-            sr, y = generate(tts, text, "ko", data / spec["ref_wav"],
-                             spec["ref_text"], "ko", **params)
-            save(f"{name}-heldout{i}-ko.wav", sr, y)
-        del tts
-        try:
-            import torch
-            torch.cuda.empty_cache()
-        except ImportError:
-            pass
+        if name == aud.get("heldout_combo", "A") \
+                and aud.get("heldout_ko"):
+            spec = aud["sentences"].get("ko")
+            if spec is None:
+                ap.error("heldout_ko needs a ko audition sentence")
+            for i, text in enumerate(aud["heldout_ko"], 1):
+                sr, y = generate(tts, text, "ko", data / spec["ref_wav"],
+                                 spec["ref_text"], "ko", **params)
+                save(f"{name}-heldout{i}-ko.wav", sr, y)
+    del tts
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except ImportError:
+        pass
     print("DONE")
     return 0
 

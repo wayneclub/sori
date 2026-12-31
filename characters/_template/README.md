@@ -1,7 +1,8 @@
 # Character template
 
 Prefer: `sori init-character <name>` (creates this layout + registry
-entry). Manual copy of this folder also works.
+entry). Manual copy of this folder also works (rename
+`sentences.example.txt` to `sentences.txt`).
 
 ```
 character.yaml     # single config schema (paths/hosts/refs/training/...)

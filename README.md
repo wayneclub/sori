@@ -42,8 +42,9 @@ sori preprocess --character mycharacter        # silence-trim derived set
                 # (merges capture + import lists automatically)
 sori train      --character mycharacter        # dry-run plan
 sori train      --character mycharacter --execute   # local or SSH GPU PC
-sori sweep      --character mycharacter --s1 weights/...-e5.ckpt \
-                --s1 weights/...-e15.ckpt --s2 weights/..._e6.pth
+sori sweep      --character mycharacter \
+                --s1 weights/...-e5.ckpt weights/...-e15.ckpt \
+                --s2 weights/..._e6.pth
 sori audition   --character mycharacter --label A \
                 --s1 weights/...-e5.ckpt --s2 weights/..._e6.pth
 # listen. Your ear decides; metrics only guide.
@@ -64,7 +65,8 @@ sori status
   on a small shared-CPU VM. Not realtime. `sori generate --resident`
   (or `sori serve`) keeps the model loaded between requests and exits
   after an idle timeout, saving the reload on every line after the
-  first; switching character reloads only when weights differ.
+  first; switching character (or replacing a weights file in place)
+  reloads only when the weights actually differ.
 - **Characters are separate**: one folder per character (config, data,
   references, weights, reports, state), registered in
   `characters/registry.json`; `approve` sets the active character.

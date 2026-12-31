@@ -96,6 +96,9 @@ def build_data_zip(cfg, layout, exp):
             ref = layout.resolve(cfg["references"][lang]["path"])
             if ref.is_file():
                 z.write(ref, f"ref-{lang}.wav")
+            else:
+                print(f"warning: reference for {lang} missing at "
+                      f"{ref}; PC audition stage will fail without it")
     return zip_path
 
 
@@ -115,6 +118,8 @@ def pc_config(cfg, layout, exp):
         "train_list": "train-trim-relative.list",
         "s2_epochs": cfg["training"]["s2_epochs"],
         "s1_epochs": cfg["training"]["s1_epochs"],
+        "s2_checkpoints": cfg["training"]["s2_checkpoints"],
+        "s1_checkpoints": cfg["training"]["s1_checkpoints"],
         "batch_size": cfg["training"]["batch_size"],
         "venv_python": host.get("venv_python", "venv/Scripts/python.exe"),
         "audition": {"combos": aud["combos"],
@@ -136,7 +141,11 @@ class Remote:
             val = host.get(key) or ""
             if not isinstance(val, str) or any(
                     c in val for c in '"\'\n\r&|;`$') \
-                    or (key != "remote_dir" and " " in val):
+                    or (key != "remote_dir" and " " in val) \
+                    or (key in ("host", "user")
+                        and val.startswith("-")):
+                # leading '-' would be parsed by ssh/scp as an option
+                # (e.g. host=-oProxyCommand=... runs a local command)
                 raise SoriError(f"hosts.train.{key} {val!r} contains "
                                 f"characters unsafe for the SSH "
                                 f"command line")
@@ -145,7 +154,11 @@ class Remote:
                             "remote_dir are required for ssh training")
         self.execute = execute
         self.remote_dir = host["remote_dir"].rstrip("/")
-        self.ssh_opts = shlex.split(host.get("ssh_options") or "")
+        try:
+            self.ssh_opts = shlex.split(host.get("ssh_options") or "")
+        except ValueError as e:
+            raise SoriError(f"hosts.train.ssh_options is not valid "
+                            f"shell quoting: {e}")
         self.target = (f"{host['user']}@{host['host']}"
                        if host.get("user") else host["host"])
 
@@ -166,6 +179,24 @@ class Remote:
     def ssh(self, remote_cmd):
         self._run(["ssh", *self.ssh_opts, self.target, remote_cmd])
 
+    def ssh_capture(self, remote_cmd):
+        """ssh with stdout captured (for the dataset-zip hash check:
+        printing both hashes without comparing them verified nothing)."""
+        cmd = ["ssh", *self.ssh_opts, self.target, remote_cmd]
+        print("+", " ".join(shlex.quote(str(c)) for c in cmd), flush=True)
+        if not self.execute:
+            return ""
+        try:
+            r = subprocess.run([str(c) for c in cmd], check=True,
+                               capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            raise SoriError(f"remote command failed ({e.returncode}): "
+                            f"ssh ... {(e.stderr or '')[-300:]}")
+        except OSError as e:
+            raise SoriError(f"could not run ssh: {e} "
+                            f"(install OpenSSH client / check PATH)")
+        return r.stdout
+
     def push(self, local, remote_rel):
         self._run(["scp", *self.ssh_opts, str(local),
                    f"{self.target}:{self.remote_dir}/{remote_rel}"])
@@ -182,19 +213,35 @@ class Remote:
 def train(cfg, layout, execute=False, stages=None, skip_sync=False):
     plan = train_plan(cfg)
     print(json.dumps(plan, indent=2))
+    # validate even in dry-run: a plan that prints cleanly but would
+    # fail on --execute (bad stage/exp/host) is a false promise
+    exp = exp_name(cfg)
+    stages = _validate_stages(stages)
+    if plan["host_kind"] == "ssh":
+        Remote(cfg, execute=False)
     if not execute:
         print("dry-run only; pass --execute to train")
         return []
     if not layout.trim_list.is_file():
         raise SoriError(f"missing {layout.trim_list}; run preprocess first")
-    exp = exp_name(cfg)
-    stages = _validate_stages(stages)
     if plan["host_kind"] == "local":
         pc_cfg = pc_config(cfg, layout, exp)
         build_data_zip(cfg, layout, exp)  # writes train-relative.list
         pc_cfg.update({"base_dir": str(layout.root), "data_dir": "data/trim",
                        "data_zip": "",
-                       "train_list": "train-relative.list"})
+                       "train_list": "train-relative.list",
+                       # local: the configured checkout + this Python,
+                       # not the remote defaults (<base>/GPT-SoVITS and
+                       # venv/Scripts/python.exe, which need not exist)
+                       "gptsovits_dir": str(Path(
+                           cfg["paths"]["gptsovits_dir"])
+                           .expanduser().resolve()),
+                       "venv_python": sys.executable})
+        for lang, spec in pc_cfg["audition"]["sentences"].items():
+            # refs live in refs/, not in data/trim as ref-<lang>.wav
+            # (that name only exists inside the remote dataset zip)
+            spec["ref_wav"] = str(layout.resolve(
+                cfg["references"][lang]["path"]))
         cfg_path = layout.root / "pc_config.json"
         cfg_path.write_text(json.dumps(pc_cfg, ensure_ascii=False, indent=2),
                             encoding="utf-8")
@@ -212,15 +259,26 @@ def train(cfg, layout, execute=False, stages=None, skip_sync=False):
                         encoding="utf-8")
     if not skip_sync:
         zip_path = build_data_zip(cfg, layout, exp)
-        print(f"dataset zip {zip_path} sha256={sha256(zip_path)}")
-        remote.ssh(f'mkdir "{remote.remote_dir}\\sori" 2>nul')
+        local_hash = sha256(zip_path)
+        print(f"dataset zip {zip_path} sha256={local_hash}")
+        # idempotent: plain mkdir exits non-zero when the dir exists,
+        # which failed every rerun after the first sync
+        remote.ssh(f'if not exist "{remote.remote_dir}\\sori" '
+                   f'mkdir "{remote.remote_dir}\\sori"')
         for f in sorted((ROOT / "sori").glob("*.py")):
             remote.push(f, f"sori/{f.name}")
         remote.push(zip_path, f"{exp}-data.zip")
         remote.push(cfg_path, f"pc_config_{exp}.json")
-        remote.ssh('powershell -c "(Get-FileHash '
-                   f"'{remote.remote_dir}/{exp}-data.zip' "
-                   '-Algorithm SHA256).Hash"')
+        remote_hash = remote.ssh_capture(
+            'powershell -c "(Get-FileHash '
+            f"'{remote.remote_dir}/{exp}-data.zip' "
+            '-Algorithm SHA256).Hash"').strip().lower()
+        if remote_hash != local_hash:
+            raise SoriError(
+                f"dataset zip hash mismatch after upload: local "
+                f"{local_hash} vs remote {remote_hash or '(none)'}; "
+                f"re-run train to re-sync before training on it")
+        print("dataset zip sha256 verified on PC")
     else:
         # --skip-sync skips code+data, never the config: training with
         # a stale pc_config (old epochs/sentences) is a silent defect
