@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.3.3 — 2026-12-30
+
+Remaining-defects audit: import diarization/subtitles, speech-rate
+metrics, and error paths that still tracebacked or silently did the
+wrong thing.
+
+- Import: `--subtitles file.srt|.vtt` subtitle-assisted segmentation
+  (cues merged into 3-8 s clips, cue text = transcript, long cues
+  split proportionally, malformed cues error with line numbers).
+- Import: `--diarize` speaker clustering (log-mel embedding +
+  agglomerative cosine clustering, no new dependency);
+  `--speakers`, `--keep-speaker largest|<rank>`,
+  `--diarize-threshold`; rejected clips move to
+  `import-work/rejected/`, never deleted.
+- Import: `--segment-min-s`/`--segment-max-s`; conflicting options
+  rejected; transcribe/vocal-isolation command failures now error
+  instead of silently producing transcript-less clips; no-segment
+  and no-valid-clip imports error instead of reporting success.
+- Preprocess merges capture + import lists by default (import-only
+  datasets previously dead-ended); float/int32/stereo clips
+  normalize instead of crashing or scoring as silence.
+- Metrics: speech rate (chars/total second) reported beside
+  articulation (chars/voiced second) in score/sweep/audition/status,
+  with `speech_rate_error_pct` and a config target; voiced/pause
+  seconds and char count included. Rates now use the clip's own
+  sample rate (non-32 kHz clips scored wrong before) and dtype
+  (int32 overflowed). Speaker-cosine cache is keyed by checkpoint;
+  model/clip failures return None instead of crashing.
+- Resident: bad ports, bind conflicts, non-sori/garbage replies,
+  empty replies, busy-server detection and spawned-server death all
+  error cleanly with the fix named; request field types validated;
+  a disconnected client no longer kills the server.
+- Remote: unknown/duplicate train stages and shell-unsafe
+  exp_name/host/user/remote_dir/venv_python rejected before any SSH;
+  ssh/scp failures become clean errors; the dataset zip contains
+  exactly the listed clips (stray WAVs no longer shipped, missing
+  clips error); `--skip-sync` still pushes the pc config (stale
+  config was a silent defect).
+- Capture: helper timeout/start failure no longer tracebacks the
+  batch; missing/empty sentence file, unknown language, bad
+  parallel/start/only values error cleanly.
+- `init-character --force` refills missing files only; it no longer
+  overwrites an edited character.yaml.
+- Score/audition/benchmark/setup-pc/pc-runner error paths cleaned
+  (missing dirs/files/manifests, ffmpeg failures, zip-slip guard on
+  the G2PW download, asserts replaced with named errors).
+- Resident Chinese generation: generation chdirs into the
+  GPT-SoVITS checkout (G2PW resolves relative to cwd, lazily on
+  first zh request) and restores cwd afterwards.
+- CI: ffmpeg installed explicitly (tests shell out to it), package
+  installed so the `sori` console script is smoke-tested, Python
+  3.10-3.12, read-only permissions, timeout, cancel-in-progress.
+
 ## 0.3.2 — 2026-12-30
 
 Full audit fixes. Resident measured on RTX 4060 Ti: cold 48.6 s,

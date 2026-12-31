@@ -67,7 +67,9 @@ def cmd_init_character(args):
         raise SoriError(f"{base} already exists; use --force to refill "
                         f"missing files (existing data is kept)")
     layout = Layout(base).ensure()
-    if not layout.config.is_file() or args.force:
+    if not layout.config.is_file():
+        # --force refills missing files only; never overwrite an
+        # edited character.yaml (that would destroy the user's config)
         layout.config.write_text(template_yaml(args.name), encoding="utf-8")
     if not layout.sentences.is_file():
         example = CHARACTERS / "_template" / "sentences.example.txt"
@@ -104,7 +106,12 @@ def cmd_import(args):
         vocal_isolation_cmd=args.vocal_isolation_cmd,
         transcribe_cmd=args.transcribe_cmd,
         separate=args.separate, transcribe=args.transcribe,
-        whisper_model=args.whisper_model)
+        whisper_model=args.whisper_model,
+        subtitles=args.subtitles, diarize=args.diarize,
+        speakers=args.speakers, keep_speaker=args.keep_speaker,
+        diarize_threshold=args.diarize_threshold,
+        segment_min_s=args.segment_min_s,
+        segment_max_s=args.segment_max_s)
     if not out:
         print("no transcribed clips yet; fill transcripts, then rerun "
               "or merge manually before preprocess")
@@ -181,16 +188,27 @@ def cmd_generate(args):
     if args.resident:
         from .resident import ensure_server, request
         ensure_server(port=args.port, idle_timeout_s=args.idle_timeout)
-        resp = request({"character": name, "text": args.text,
-                        "language": args.language,
-                        # absolute: relative would resolve in server cwd
-                        "output": str(Path(args.output).resolve()),
-                        "device": args.device, "force": args.force},
-                       port=args.port)
+        try:
+            resp = request({"character": name, "text": args.text,
+                            "language": args.language,
+                            # absolute: relative would resolve in
+                            # the server's cwd
+                            "output": str(Path(args.output).resolve()),
+                            "device": args.device, "force": args.force},
+                           port=args.port)
+        except OSError as e:
+            raise SoriError(f"resident server on port {args.port} "
+                            f"stopped answering: {e}")
         if not resp.get("ok"):
             raise SoriError(f"resident server: {resp.get('error')}"
                             + (f"\n{resp['traceback']}"
                                if resp.get("traceback") else ""))
+        missing = [k for k in ("output", "duration_s", "load_s",
+                               "gen_s", "resident") if k not in resp]
+        if missing:
+            raise SoriError(f"resident server reply missing {missing}: "
+                            f"{resp!r} (stale server from an older "
+                            f"sori? stop it: sori serve --stop)")
         print(f"wrote {resp['output']} {resp['duration_s']}s "
               f"(load {resp['load_s']}s gen {resp['gen_s']}s"
               f"{', model already resident' if resp['resident'] else ''})")
@@ -354,8 +372,14 @@ def _metrics_summary(layout):
                 best = max(rows, key=lambda r: r["cosine"])
                 artic = best.get("articulation_error_pct")
                 artic_s = (f" artic={artic:+.1f}%"
-                           if isinstance(artic, (int, float)) else "")
-                bits.append(f"sweep best cos={best['cosine']:.3f}{artic_s} "
+                           if isinstance(artic, (int, float))
+                           and not isinstance(artic, bool) else "")
+                rate = best.get("speech_rate_error_pct")
+                rate_s = (f" rate={rate:+.1f}%"
+                          if isinstance(rate, (int, float))
+                          and not isinstance(rate, bool) else "")
+                bits.append(f"sweep best cos={best['cosine']:.3f}"
+                            f"{artic_s}{rate_s} "
                             f"({best.get('config', '?')})")
         except (ValueError, KeyError, AttributeError, TypeError):
             pass
@@ -440,6 +464,23 @@ def build_parser():
     p.add_argument("--transcribe", choices=["whisper"],
                    help="faster-whisper transcripts (sori[import] extra)")
     p.add_argument("--whisper-model", default="small")
+    p.add_argument("--subtitles",
+                   help=".srt/.vtt for subtitle-assisted segmentation "
+                        "(cue text becomes the transcript)")
+    p.add_argument("--diarize", action="store_true",
+                   help="cluster clips by speaker and keep one speaker "
+                        "(rejected clips move to import-work/rejected/)")
+    p.add_argument("--speakers", type=int, default=0,
+                   help="diarize: expected speaker count (0 = auto)")
+    p.add_argument("--keep-speaker", default="largest",
+                   help="diarize: 'largest' (most speech) or speaker "
+                        "rank 0, 1, ... by total duration")
+    p.add_argument("--diarize-threshold", type=float, default=0.80,
+                   help="diarize auto mode: merge similarity threshold")
+    p.add_argument("--segment-min-s", type=float, default=3.0,
+                   help="minimum clip length seconds (default 3)")
+    p.add_argument("--segment-max-s", type=float, default=8.0,
+                   help="maximum clip length seconds (default 8)")
     p.set_defaults(fn=cmd_import)
 
     p = sub.add_parser("preprocess", help="silence-trim derived dataset")

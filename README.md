@@ -34,7 +34,12 @@ sori capture    --character mycharacter        # Fish TTS dataset
 sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko
                 # extras: pip install 'sori[import]' for yt-dlp URLs,
                 # --separate (Demucs) and --transcribe whisper
+sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko \
+                --subtitles ~/rec/session1.srt --diarize
+                # subtitle-assisted segmentation (cue text = transcript)
+                # + speaker clustering, keep the largest speaker
 sori preprocess --character mycharacter        # silence-trim derived set
+                # (merges capture + import lists automatically)
 sori train      --character mycharacter        # dry-run plan
 sori train      --character mycharacter --execute   # local or SSH GPU PC
 sori sweep      --character mycharacter --s1 weights/...-e5.ckpt \

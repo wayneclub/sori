@@ -44,9 +44,13 @@ def probe(path):
     p = Path(path)
     if not p.is_file() or p.stat().st_size < 1000:
         return None
-    r = subprocess.run([find_tool("ffprobe"), "-v", "quiet", "-print_format", "json",
-                        "-show_streams", "-show_format", str(p)],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run([find_tool("ffprobe"), "-v", "quiet",
+                            "-print_format", "json", "-show_streams",
+                            "-show_format", str(p)],
+                           capture_output=True, text=True)
+    except OSError:
+        return None  # ffprobe missing: probe fails, callers hint
     if r.returncode != 0:
         return None
     try:
@@ -56,8 +60,12 @@ def probe(path):
         dur = float(info["format"]["duration"])
     except (KeyError, IndexError, ValueError, json.JSONDecodeError):
         return None
-    v = subprocess.run([find_tool("ffmpeg"), "-i", str(p), "-af", "volumedetect",
-                        "-f", "null", "-"], capture_output=True, text=True)
+    try:
+        v = subprocess.run([find_tool("ffmpeg"), "-i", str(p), "-af",
+                            "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True)
+    except OSError:
+        return None
     m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", v.stderr)
     return sr, ch, dur, float(m.group(1)) if m else -999.0
 
@@ -71,32 +79,79 @@ def is_valid_clip(path, min_dur=0.5):
 def convert_wav32k(src, dst):
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(src),
-                        "-ar", str(SR), "-ac", "1", "-sample_fmt", "s16",
-                        str(dst)], capture_output=True, text=True)
-    return r.returncode == 0
+    try:
+        r = subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error",
+                            "-i", str(src), "-ar", str(SR), "-ac", "1",
+                            "-sample_fmt", "s16", str(dst)],
+                           capture_output=True, text=True)
+    except OSError:
+        return False  # ffmpeg missing; caller raises with a hint
+    return r.returncode == 0 and dst.is_file()
 
 
-def frame_silence(y, thresh_db=-40.0):
+def to_int16(y):
+    """Normalize any WAV sample dtype to int16 mono.
+
+    Float WAVs are -1..1 (astype(int16) would zero them), int32 WAVs
+    overflow int16, uint8 WAVs are offset binary. Multi-channel input
+    keeps the first channel. Everything downstream (silence analysis,
+    trim, metrics) assumes int16."""
     import numpy as np
-    n = len(y) // FRAME
-    frames = y[:n * FRAME].reshape(n, FRAME).astype(np.float64) / 32768.0
+    y = np.asarray(y)
+    if y.ndim > 1:
+        y = y[:, 0]
+    if y.dtype.kind == "f":
+        return (y.clip(-1, 1) * 32767).astype(np.int16)
+    if y.dtype == np.uint8:
+        return ((y.astype(np.int32) - 128) * 256).astype(np.int16)
+    if y.dtype.kind in "iu" and y.dtype.itemsize > 2:
+        return (y.astype(np.float64) / (1 << (8 * y.dtype.itemsize - 17))
+                ).clip(-32768, 32767).astype(np.int16)
+    return y.astype(np.int16)
+
+
+def frame_silence(y, thresh_db=-40.0, sr=SR):
+    """Per-10ms-frame silence mask. Frame size follows the clip's own
+    sample rate: assuming 32 kHz for a 16 kHz clip halves voiced time
+    and doubles every rate metric."""
+    import numpy as np
+    frame = max(1, int(round(sr / 100)))  # 10 ms
+    n = len(y) // frame
+    if n == 0:
+        return np.zeros(0, dtype=bool)
+    frames = y[:n * frame].reshape(n, frame).astype(np.float64) / 32768.0
     rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
     return 20 * np.log10(rms + 1e-12) < thresh_db
 
 
-def silence_ratio(y):
-    sil = frame_silence(y)
+def silence_ratio(y, sr=SR):
+    sil = frame_silence(y, sr=sr)
     return float(sil.mean()) if len(sil) else 0.0
 
 
-def articulation_cps(y, text):
+def char_count(text):
+    """Spoken characters: letters/digits only (no spaces/punctuation)."""
+    return len(re.sub(r"[\s\W_]", "", text or "", flags=re.UNICODE))
+
+
+def voiced_seconds(y, sr=SR):
+    sil = frame_silence(y, sr=sr)
+    return float((~sil).sum()) * 0.01
+
+
+def articulation_cps(y, text, sr=SR):
     """Characters per voiced second (silence excluded). Perceived speed
     tracks this, not total duration."""
-    chars = len(re.sub(r"[\s\W_]", "", text, flags=re.UNICODE))
-    sil = frame_silence(y)
-    voiced_s = float((~sil).sum()) * FRAME / SR
-    return chars / voiced_s if voiced_s > 0 else 0.0
+    voiced_s = voiced_seconds(y, sr=sr)
+    return char_count(text) / voiced_s if voiced_s > 0 else 0.0
+
+
+def speech_rate_cps(y, text, sr=SR):
+    """Characters per total second (pauses included). Articulation
+    alone can look right while pauses inflate; total duration alone
+    can match while words rush. Report both (docs/METRICS.md)."""
+    dur = len(y) / sr if sr else 0.0
+    return char_count(text) / dur if dur > 0 else 0.0
 
 
 def f0_stats(path):
@@ -106,8 +161,11 @@ def f0_stats(path):
         import numpy as np
     except ImportError:
         return None
-    y, sr = librosa.load(str(path), sr=SR, mono=True)
-    f0 = librosa.yin(y, fmin=80, fmax=500, sr=sr)
+    try:
+        y, sr = librosa.load(str(path), sr=SR, mono=True)
+        f0 = librosa.yin(y, fmin=80, fmax=500, sr=sr)
+    except Exception:
+        return None  # unreadable clip: F0 unknown, not a crash
     rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
     n = min(len(f0), len(rms))
     voiced = f0[:n][rms[:n] > np.percentile(rms[:n], 40)]
@@ -123,6 +181,7 @@ def trim_clip(y, head_s=0.05, tail_s=0.10, internal_cap_s=0.35,
     """Silence-trim one clip. Returns (samples, ok). Untrimmed clips
     teach 'rush the words, then pause long' (docs/LESSONS.md)."""
     import numpy as np
+    y = to_int16(y)
     sil = frame_silence(y)
     speech = np.where(~sil)[0]
     if len(speech) == 0:
@@ -179,6 +238,12 @@ def write_train_list(path, rows):
 def backup_create(src, dst):
     """Copy tree + SHA256SUMS.txt, then verify. Returns exit code."""
     src, dst = Path(src), Path(dst)
+    if not src.is_dir():
+        raise SystemExit(f"source not a directory: {src}")
+    if dst.resolve() == src.resolve() \
+            or dst.resolve().is_relative_to(src.resolve()):
+        raise SystemExit(f"destination {dst} is inside source {src}; "
+                         f"backing up into itself would recurse")
     if dst.exists() and any(dst.iterdir()):
         raise SystemExit(f"destination not empty: {dst}")
     dst.mkdir(parents=True, exist_ok=True)
@@ -211,7 +276,9 @@ def backup_verify(directory):
             continue
         expected, rel = line.split("  ", 1)
         p = directory / rel
-        if not p.exists() or sha256(p) != expected:
+        # a hand-edited SHA256SUMS must not point outside the backup
+        if not p.resolve().is_relative_to(directory.resolve()) \
+                or not p.is_file() or sha256(p) != expected:
             bad.append(rel)
     print(f"verify {directory}: {total - len(bad)}/{total} OK")
     for rel in bad:

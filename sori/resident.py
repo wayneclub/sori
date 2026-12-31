@@ -22,6 +22,14 @@ DEFAULT_PORT = 18765
 DEFAULT_IDLE_TIMEOUT_S = 900
 
 
+def _check_port(port):
+    if not isinstance(port, int) or isinstance(port, bool) \
+            or not (1 <= port <= 65535):
+        raise SoriError(f"port must be an integer in [1, 65535], "
+                        f"got {port!r}")
+    return port
+
+
 class ResidentEngine:
     """Caches one loaded TTS model keyed by (dir, s1, s2, device)."""
 
@@ -79,6 +87,17 @@ def _handle(engine, req):
     for field in ("character", "text", "output"):
         if not req.get(field):
             raise SoriError(f"request missing required field {field!r}")
+        if not isinstance(req[field], str):
+            raise SoriError(f"request field {field!r} must be a string, "
+                            f"got {req[field]!r}")
+    for field in ("language", "device"):
+        if req.get(field) is not None \
+                and not isinstance(req[field], str):
+            raise SoriError(f"request field {field!r} must be a string, "
+                            f"got {req[field]!r}")
+    if req.get("device") not in (None, "cpu", "cuda"):
+        raise SoriError(f"device must be 'cpu' or 'cuda', "
+                        f"got {req['device']!r}")
     cfg, layout = load_character(req["character"])
     State(layout).require("generate", force=bool(req.get("force")))
     sr, y, stats = engine.generate(cfg, layout, req["text"],
@@ -95,11 +114,21 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
     {"character","text","language","output","device"?,"force"?}
     Replies one JSON line. {"ping":true} -> {"ok":true,"pong":true}.
     Exits after idle_timeout_s without a request (0 = never)."""
+    _check_port(port)
+    if idle_timeout_s is None or idle_timeout_s < 0:
+        raise SoriError(f"idle_timeout_s must be >= 0, "
+                        f"got {idle_timeout_s!r}")
     engine = engine or ResidentEngine()
     handler = handler or (lambda req: _handle(engine, req))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", port))
+    try:
+        srv.bind(("127.0.0.1", port))
+    except OSError as e:
+        srv.close()
+        raise SoriError(f"cannot listen on 127.0.0.1:{port}: {e} "
+                        f"(another resident server already running? "
+                        f"stop it with: sori serve --stop --port {port})")
     srv.listen(5)
     srv.settimeout(1.0)
     print(f"sori serve listening on 127.0.0.1:{port} "
@@ -145,12 +174,19 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
                     resp = {"ok": False,
                             "error": f"{type(e).__name__}: {e}",
                             "traceback": tb[-2000:]}
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                try:
+                    conn.sendall((json.dumps(resp) + "\n")
+                                 .encode("utf-8"))
+                except OSError:
+                    pass  # client went away; keep serving
     finally:
         srv.close()
 
 
 def request(req, port=DEFAULT_PORT, timeout=600):
+    """One JSON-lines request. Connection errors stay OSError (callers
+    probe with them); a malformed reply is a SoriError."""
+    _check_port(port)
     with socket.create_connection(("127.0.0.1", port),
                                   timeout=timeout) as s:
         s.sendall((json.dumps(req) + "\n").encode("utf-8"))
@@ -162,15 +198,38 @@ def request(req, port=DEFAULT_PORT, timeout=600):
             data += chunk
             if len(data) > 1_000_000:
                 raise SoriError("resident response too large (>1 MB)")
-    return json.loads(data.decode("utf-8"))
+    if not data.strip():
+        raise SoriError(f"resident server on port {port} closed the "
+                        f"connection without replying (crashed? run "
+                        f"`sori serve --port {port}` to see the error)")
+    try:
+        resp = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise SoriError(f"port {port} answered with non-JSON data; "
+                        f"it is probably not a sori resident server")
+    if not isinstance(resp, dict):
+        raise SoriError(f"resident server reply is not a JSON object: "
+                        f"{resp!r}")
+    return resp
 
 
 def ensure_server(port=DEFAULT_PORT,
                   idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S, wait_s=30):
     """Start `sori serve` detached if nothing answers on the port."""
+    _check_port(port)
     try:
         if request({"ping": True}, port=port, timeout=2).get("pong"):
             return False
+        raise SoriError(f"port {port} answers but is not a sori "
+                        f"resident server; choose another --port")
+    except TimeoutError:
+        # connected but no pong: a resident server busy generating
+        # (requests are served one at a time) -- spawning a second
+        # server on the same port would just fail to bind
+        raise SoriError(f"resident server on port {port} is busy or "
+                        f"not answering; wait for the current "
+                        f"generation, or stop it: "
+                        f"sori serve --stop --port {port}")
     except OSError:
         pass
     kwargs = {}
@@ -182,7 +241,7 @@ def ensure_server(port=DEFAULT_PORT,
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(
+    proc = subprocess.Popen(
         [sys.executable, "-m", "sori", "serve", "--port", str(port),
          "--idle-timeout", str(idle_timeout_s)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -194,6 +253,8 @@ def ensure_server(port=DEFAULT_PORT,
             if request({"ping": True}, port=port, timeout=2).get("pong"):
                 return True
         except OSError:
+            if proc.poll() is not None:
+                break  # spawned server died; do not wait out the clock
             time.sleep(0.3)
     raise SoriError(f"resident server did not start on port {port}; "
                     f"run `sori serve --port {port}` to see the error")
@@ -201,6 +262,7 @@ def ensure_server(port=DEFAULT_PORT,
 
 def stop_server(port=DEFAULT_PORT):
     """Ask a running resident server to exit. True if it answered."""
+    _check_port(port)
     try:
         return bool(request({"shutdown": True}, port=port,
                             timeout=5).get("shutdown"))

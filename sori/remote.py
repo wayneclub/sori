@@ -7,6 +7,7 @@ audio move only between your machines, never into git. Scoring stays
 on the PC; only JSON comes back (slow links punish loose WAVs).
 """
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -31,25 +32,66 @@ def train_plan(cfg):
             "dataset": "data/trim/train.list"}
 
 
+_EXP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 def exp_name(cfg):
-    return cfg["training"].get("exp_name") or f"{cfg['name']}600"
+    exp = cfg["training"].get("exp_name") or f"{cfg['name']}600"
+    # exp lands in shell commands, zip names and remote paths on both
+    # machines; anything outside a plain name is a quoting/injection
+    # hazard, not a feature
+    if not isinstance(exp, str) or not _EXP_RE.match(exp) \
+            or ".." in exp:
+        raise SoriError(f"training.exp_name {exp!r} must be a plain "
+                        f"name (letters, digits, '.', '-', '_')")
+    return exp
+
+
+def _validate_stages(stages):
+    stages = list(stages) if stages else list(STAGES)
+    unknown = [s for s in stages if s not in STAGES]
+    if unknown:
+        raise SoriError(f"unknown train stage(s) {unknown}; choose "
+                        f"from {STAGES}")
+    if len(set(stages)) != len(stages):
+        raise SoriError(f"duplicate train stages: {stages}")
+    return stages
 
 
 def build_data_zip(cfg, layout, exp):
+    """Zip exactly the clips the trim list names (+ references).
+
+    The old glob-every-wav approach shipped stray clips and silently
+    omitted listed clips stored elsewhere, so the PC trained on a
+    different dataset than the list described."""
     if not layout.trim_list.is_file():
         raise SoriError(f"missing {layout.trim_list}; run preprocess first")
-    rows = []
-    for line in layout.trim_list.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            path, spk, lang, text = line.split("|", 3)
-            rows.append(f"wav/{Path(path).name}|{spk}|{lang}|{text}")
+    from .audio import read_train_list
+    try:
+        rows_in = read_train_list(layout.trim_list)
+    except ValueError as e:
+        raise SoriError(str(e))
+    if not rows_in:
+        raise SoriError(f"empty train list: {layout.trim_list}")
+    rows, seen = [], set()
+    for path, spk, lang, text in rows_in:
+        name = Path(path).name
+        if name in seen:
+            raise SoriError(f"duplicate clip basename {name} in "
+                            f"{layout.trim_list}")
+        seen.add(name)
+        if not Path(path).is_file():
+            raise SoriError(f"clip in train list not found: {path}")
+        rows.append((path, f"wav/{name}|{spk}|{lang}|{text}"))
     rel_list = layout.root / "data" / "trim" / "train-relative.list"
-    rel_list.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    rel_list.parent.mkdir(parents=True, exist_ok=True)
+    rel_list.write_text("\n".join(r[1] for r in rows) + "\n",
+                        encoding="utf-8")
     zip_path = layout.root / f"{exp}-data.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(rel_list, "train-trim-relative.list")
-        for wav in sorted(layout.trim_wav.glob("*.wav")):
-            z.write(wav, f"wav/{wav.name}")
+        for path, _ in rows:
+            z.write(path, f"wav/{Path(path).name}")
         for lang in cfg["languages"]:
             ref = layout.resolve(cfg["references"][lang]["path"])
             if ref.is_file():
@@ -88,6 +130,19 @@ def pc_config(cfg, layout, exp):
 class Remote:
     def __init__(self, cfg, execute):
         host = cfg["hosts"]["train"]
+        # these values are interpolated into a Windows shell command
+        # over SSH; quotes/newlines would break out of it
+        for key in ("host", "user", "remote_dir", "venv_python"):
+            val = host.get(key) or ""
+            if not isinstance(val, str) or any(
+                    c in val for c in '"\'\n\r&|;`$') \
+                    or (key != "remote_dir" and " " in val):
+                raise SoriError(f"hosts.train.{key} {val!r} contains "
+                                f"characters unsafe for the SSH "
+                                f"command line")
+        if not host.get("host") or not host.get("remote_dir"):
+            raise SoriError("hosts.train.host and hosts.train."
+                            "remote_dir are required for ssh training")
         self.execute = execute
         self.remote_dir = host["remote_dir"].rstrip("/")
         self.ssh_opts = shlex.split(host.get("ssh_options") or "")
@@ -97,7 +152,16 @@ class Remote:
     def _run(self, cmd):
         print("+", " ".join(shlex.quote(str(c)) for c in cmd), flush=True)
         if self.execute:
-            subprocess.run([str(c) for c in cmd], check=True)
+            try:
+                subprocess.run([str(c) for c in cmd], check=True)
+            except subprocess.CalledProcessError as e:
+                raise SoriError(
+                    f"remote command failed ({e.returncode}): "
+                    f"{cmd[0]} ... (see output above; training state "
+                    f"on the PC is in stage_status_*.json)")
+            except OSError as e:
+                raise SoriError(f"could not run {cmd[0]}: {e} "
+                                f"(install OpenSSH client / check PATH)")
 
     def ssh(self, remote_cmd):
         self._run(["ssh", *self.ssh_opts, self.target, remote_cmd])
@@ -124,7 +188,7 @@ def train(cfg, layout, execute=False, stages=None, skip_sync=False):
     if not layout.trim_list.is_file():
         raise SoriError(f"missing {layout.trim_list}; run preprocess first")
     exp = exp_name(cfg)
-    stages = stages or STAGES
+    stages = _validate_stages(stages)
     if plan["host_kind"] == "local":
         pc_cfg = pc_config(cfg, layout, exp)
         build_data_zip(cfg, layout, exp)  # writes train-relative.list
@@ -157,6 +221,10 @@ def train(cfg, layout, execute=False, stages=None, skip_sync=False):
         remote.ssh('powershell -c "(Get-FileHash '
                    f"'{remote.remote_dir}/{exp}-data.zip' "
                    '-Algorithm SHA256).Hash"')
+    else:
+        # --skip-sync skips code+data, never the config: training with
+        # a stale pc_config (old epochs/sentences) is a silent defect
+        remote.push(cfg_path, f"pc_config_{exp}.json")
     venv_py = cfg["hosts"]["train"].get("venv_python",
                                         "venv/Scripts/python.exe")
     remote.ssh(f'cd /d "{remote.remote_dir}\\GPT-SoVITS" && '

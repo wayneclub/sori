@@ -57,15 +57,38 @@ pip install 'sori[import]'     # yt-dlp + faster-whisper + demucs
 sori import --character mycharacter --input ~/rec/session.mp4 --language ko
 sori import --character mycharacter --input "https://..." --language ko \
             --separate --transcribe whisper
+sori import --character mycharacter --input ~/rec/session.mp4 --language ko \
+            --subtitles ~/rec/session.srt --diarize
 ```
 
 - Extracts audio (ffmpeg), optionally isolates vocals (Demucs
   `--separate`), segments on silence into 3-8 s clips, optionally
   transcribes (faster-whisper `--transcribe whisper`,
   `--whisper-model small` default).
-- Without transcription, clips land in `transcripts.todo.txt` for
-  exact manual transcripts. Screen imported clips by ear: other
-  speakers, music, and extreme emotion poison training.
+- Subtitle-assisted segmentation (`--subtitles file.srt|.vtt`):
+  when the recording ships with subtitles, cue timing beats silence
+  guessing. Adjacent cues merge into 3-8 s clips
+  (`--segment-min-s`/`--segment-max-s`), cue text becomes the
+  transcript, and transcription options are ignored. Long cues split
+  proportionally at word boundaries (approximate timing). Subtitle
+  timing/text is not always exact: screen by ear, and if no segments
+  are found the cues probably do not match this recording.
+- Speaker clustering (`--diarize`): clips are embedded (log-mel
+  spectrum, no extra dependency) and clustered by cosine similarity;
+  only one speaker is kept -- `--keep-speaker largest` (default,
+  most speech) or a rank (`0`, `1`, ... by total duration).
+  `--speakers N` fixes the count; otherwise `--diarize-threshold`
+  (default 0.80) decides. Rejected clips move to
+  `data/raw/import-work/rejected/` for inspection, never deleted.
+  This separates clearly different voices; similar voices, overlap
+  and music still need screening by ear.
+- Without transcription or subtitles, clips land in
+  `transcripts.todo.txt` for exact manual transcripts. Screen
+  imported clips by ear: other speakers, music, and extreme emotion
+  poison training.
+- `sori preprocess` merges the capture list and the import list
+  automatically, so capture-only, import-only and mixed datasets all
+  flow through without manual list surgery.
 - Custom tools can replace the built-ins:
   `--vocal-isolation-cmd 'cmd {input} {output}'`,
   `--transcribe-cmd 'cmd {input}'` (transcript on stdout).

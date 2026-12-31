@@ -53,6 +53,7 @@ DEFAULTS = {
                  "combos": {"A": [15, 6], "B": [15, 4], "C": [10, 4]}},
     "metrics": {"cosine_min": 0.89, "heldout_cosine_avg_min": 0.90,
                 "f0_error_pct_max": 5.0, "articulation_error_pct_max": 5.0,
+                "speech_rate_error_pct_max": 5.0,
                 "silence_ratio_delta_max": 0.05},
     "capture": {"model": "s3-pro-free", "parallel": 3, "speed": 1.0},
 }
@@ -370,7 +371,7 @@ def validate(cfg):
         if not _is_num(m.get(k)) or not (-1 <= m[k] <= 1):
             p.append(f"metrics.{k} must be a number in [-1, 1], got {m.get(k)!r}")
     for k in ("f0_error_pct_max", "articulation_error_pct_max",
-              "silence_ratio_delta_max"):
+              "speech_rate_error_pct_max", "silence_ratio_delta_max"):
         if not _is_num(m.get(k)) or m[k] < 0:
             p.append(f"metrics.{k} must be a non-negative number, got {m.get(k)!r}")
     aud = cfg.get("audition") or {}
@@ -388,6 +389,36 @@ def validate(cfg):
                     or not all(_is_int(x) and x > 0 for x in v):
                 p.append(f"audition.combos.{name} must be "
                          f"[s1_epoch, s2_epoch], got {v!r}")
+    # string-typed fields: a number/list here crashes far downstream
+    # (path joins, SSH command lines) instead of at load time
+    exp = t.get("exp_name")
+    if exp and (not isinstance(exp, str)
+                or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$", exp)
+                or ".." in exp):
+        p.append(f"training.exp_name must be a plain name (letters, "
+                 f"digits, '.', '-', '_'), got {exp!r}")
+    for section, keys in (
+            ("paths", ("gptsovits_dir", "fish_helper")),
+            ("generation", ("s1_weights", "s2_weights")),
+            ("capture", ("model",))):
+        sec = cfg.get(section) or {}
+        for k in keys:
+            if not isinstance(sec.get(k), str) or not sec.get(k):
+                if section == "paths" and k == "fish_helper":
+                    continue  # optional; env var can supply it
+                p.append(f"{section}.{k} must be a non-empty string, "
+                         f"got {sec.get(k)!r}")
+    for k in ("host", "user", "remote_dir", "ssh_options",
+              "venv_python"):
+        if not isinstance(host.get(k), str):
+            p.append(f"hosts.train.{k} must be a string, "
+                     f"got {host.get(k)!r}")
+    for sub in ("sentences", "originals"):
+        vals = aud.get(sub) or {}
+        if not isinstance(vals, dict) or not all(
+                isinstance(v, str) for v in vals.values()):
+            p.append(f"audition.{sub} must map language -> string, "
+                     f"got {vals!r}")
     return p
 
 

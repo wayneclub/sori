@@ -30,7 +30,11 @@ from sori.tts import generate, load_tts  # noqa: E402
 def find_s2(exp, epoch):
     hits = sorted(Path.cwd().glob(
         f"SoVITS_weights_v2ProPlus/{exp}_e{epoch}_*.pth"))
-    assert hits, f"s2 e{epoch} weights not found for {exp}"
+    if not hits:
+        raise FileNotFoundError(
+            f"s2 e{epoch} weights not found for {exp} in "
+            f"SoVITS_weights_v2ProPlus/ (train s2 first, or fix the "
+            f"audition combo epochs)")
     return str(hits[-1].relative_to(Path.cwd())).replace("\\", "/")
 
 
@@ -38,7 +42,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--job", required=True)
     args = ap.parse_args()
-    job = json.loads(Path(args.job).read_text(encoding="utf-8"))
+    try:
+        job = json.loads(Path(args.job).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        ap.error(f"cannot read audition job {args.job}: {e}")
     exp, aud = job["exp"], job["audition"]
     out = Path(job["out_dir"])
     out.mkdir(parents=True, exist_ok=True)

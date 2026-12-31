@@ -492,6 +492,318 @@ def test_audit_032_regressions():
             assert ":1:" in str(e)
 
 
+
+def test_subtitle_parse_and_segments():
+    from sori.dataset import parse_subtitles, subtitle_segments
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        srt = Path(td) / "x.srt"
+        srt.write_text(
+            "1\n00:00:00,000 --> 00:00:02,000\n<i>Hello</i> there\n\n"
+            "2\n00:00:02,200 --> 00:00:04,500\nthis is a test\n\n"
+            "3\n00:00:20,000 --> 00:00:21,000\ntoo short tail\n",
+            encoding="utf-8")
+        cues = parse_subtitles(srt)
+        assert [c["text"] for c in cues][0] == "Hello there"
+        segs = subtitle_segments(cues, duration=30)
+        assert segs == [(0.0, 4.5, "Hello there this is a test")]
+        # cues past media end clipped/dropped
+        assert subtitle_segments(cues, duration=3.5)[0][1] == 3.5
+        vtt = Path(td) / "x.vtt"
+        vtt.write_text("WEBVTT\n\nNOTE ignore\n\ncue1\n"
+                       "00:01.000 --> 00:04.500 align:start\n"
+                       "Hello &amp; welcome\n", encoding="utf-8")
+        assert parse_subtitles(vtt)[0]["text"] == "Hello & welcome"
+        bad = Path(td) / "bad.srt"
+        bad.write_text("1\nnot a timing line\ntext\n", encoding="utf-8")
+        try:
+            parse_subtitles(bad)
+            raise AssertionError("bad subtitles accepted")
+        except SoriError as e:
+            assert "bad.srt" in str(e)
+        # long cue splits proportionally
+        long_cues = [{"start": 0.0, "end": 12.0,
+                      "text": "one two three four five six"}]
+        parts = subtitle_segments(long_cues)
+        assert len(parts) == 2 and parts[0][1] == 6.0
+        assert "one" in parts[0][2] and "six" in parts[1][2]
+
+
+def _voice(f0, sec, sr=32000):
+    t = np.arange(int(sr * sec)) / sr
+    y = sum(np.sin(2 * np.pi * f0 * k * t) / k for k in (1, 2, 3, 4))
+    return (y / np.abs(y).max() * 12000).astype(np.int16)
+
+
+def test_import_subtitles_diarize_and_preprocess_merge():
+    from sori import dataset
+    sr = 32000
+    y = np.concatenate([_voice(110, 4), np.zeros(sr, np.int16),
+                        _voice(320, 4), np.zeros(sr, np.int16),
+                        _voice(110, 4)])
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        src = Path(td) / "src.wav"
+        wavfile.write(str(src), sr, y)
+        srt = Path(td) / "x.srt"
+        srt.write_text(
+            "1\n00:00:00,000 --> 00:00:04,000\nspeaker a first\n\n"
+            "2\n00:00:05,000 --> 00:00:09,000\nspeaker b line\n\n"
+            "3\n00:00:10,000 --> 00:00:14,000\nspeaker a second\n",
+            encoding="utf-8")
+        out = dataset.import_audio(cfg, layout, str(src), "ko",
+                                   subtitles=str(srt), diarize=True)
+        assert out == [layout.import_list]
+        rows = layout.import_list.read_text(encoding="utf-8")
+        assert "speaker a first" in rows and "speaker a second" in rows
+        assert "speaker b" not in rows  # other speaker rejected
+        rejected = list((layout.import_work / "rejected").glob("*.wav"))
+        assert len(rejected) == 1
+        # import-only dataset flows into preprocess (merged lists)
+        dataset.preprocess(cfg, layout)
+        assert len(layout.trim_list.read_text(
+            encoding="utf-8").splitlines()) == 2
+        # explicit speaker count + keep rank, bad rank errors
+        from sori.dataset import cluster_speakers, diarize_clips
+        from sori.errors import SoriError
+        embs = [np.array([1.0, 0]), np.array([0.99, 0.1]),
+                np.array([0.0, 1.0])]
+        assert cluster_speakers(embs) == [0, 0, 1]
+        clips = sorted(layout.raw_wav.glob("*.wav"))
+        try:
+            diarize_clips(clips, [4.0] * len(clips), keep=9)
+            raise AssertionError("bad keep rank accepted")
+        except SoriError:
+            pass
+
+
+def test_speech_rate_and_dtype_sr_metrics():
+    from sori.audio import speech_rate_cps, to_int16
+    from sori.metrics import rate_error_pct, score_clip
+    sr = 16000  # non-32k clip: rates must use the file's own rate
+    tone = (np.sin(2 * np.pi * 200 * np.arange(sr) / sr)
+            * 16000).astype(np.int16)
+    y = np.concatenate([tone, np.zeros(sr, dtype=np.int16)])
+    assert abs(speech_rate_cps(y, "abcdefgh", sr=sr) - 4.0) < 0.3
+    with tempfile.TemporaryDirectory() as td:
+        for name, rate, data in (
+                ("a.wav", sr, y),
+                ("b.wav", 32000,
+                 np.concatenate([np.sin(np.linspace(0, 600, 32000)),
+                                 np.zeros(32000)]).astype("float32")
+                 * 0.5),
+                ("c.wav", 32000,
+                 (np.concatenate([np.sin(np.linspace(0, 600, 32000)),
+                                  np.zeros(32000)]) * 2 ** 30)
+                 .astype("int32"))):
+            p = Path(td) / name
+            wavfile.write(str(p), rate, data)
+            m = score_clip(p, "abcdefgh")
+            assert m["duration_s"] == 2.0, (name, m)
+            assert abs(m["articulation_cps"] - 8.0) < 0.5, (name, m)
+            assert abs(m["speech_rate_cps"] - 4.0) < 0.3, (name, m)
+            assert m["voiced_s"] == 1.0 and m["pause_s"] == 1.0
+    assert rate_error_pct(8.8, 8.0) == 10.0
+    assert rate_error_pct(0, 8.0) is None
+    assert to_int16(np.array([0, 128, 255], dtype=np.uint8))[1] == 0
+
+
+def test_resident_error_paths():
+    import socket
+    import threading
+    from sori.errors import SoriError
+    from sori.resident import _handle, ensure_server, request, serve
+    for fn in (lambda: request({"ping": True}, port=99999),
+               lambda: serve(port=0),
+               lambda: ensure_server(port=-1)):
+        try:
+            fn()
+            raise AssertionError("bad port accepted")
+        except SoriError:
+            pass
+    # non-sori garbage on the port -> clean error, not JSON traceback
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))  # ephemeral: fixed ports flake on rerun
+    srv.listen(1)
+    garbage_port = srv.getsockname()[1]
+
+    def garbage():
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        conn.sendall(b"hello\n")
+        conn.close()
+        srv.close()
+    threading.Thread(target=garbage, daemon=True).start()
+    try:
+        request({"ping": True}, port=garbage_port, timeout=2)
+        raise AssertionError("garbage reply accepted")
+    except SoriError as e:
+        assert "not a sori" in str(e)
+    # request field types validated before touching the engine
+    try:
+        _handle(None, {"character": 1, "text": "x", "output": "y"})
+        raise AssertionError("non-string character accepted")
+    except SoriError:
+        pass
+
+
+def test_remote_validation_and_zip_exact():
+    import zipfile
+    from sori import remote
+    from sori.errors import SoriError
+    cfg = {"name": "demo", "training": {"exp_name": "../evil"}}
+    try:
+        remote.exp_name(cfg)
+        raise AssertionError("evil exp_name accepted")
+    except SoriError:
+        pass
+    try:
+        remote._validate_stages(["s2", "bogus; rm -rf"])
+        raise AssertionError("unknown stage accepted")
+    except SoriError:
+        pass
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        layout.trim_wav.mkdir(parents=True, exist_ok=True)
+        keep = layout.trim_wav / "clip_001.wav"
+        wavfile.write(str(keep), 32000, _voice(150, 1))
+        stray = layout.trim_wav / "stray.wav"
+        wavfile.write(str(stray), 32000, _voice(150, 1))
+        layout.trim_list.write_text(f"{keep}|demo|ko|hello\n",
+                                    encoding="utf-8")
+        zpath = remote.build_data_zip(cfg, layout, "demo600")
+        names = zipfile.ZipFile(zpath).namelist()
+        assert "wav/clip_001.wav" in names
+        assert "wav/stray.wav" not in names  # exactly the listed clips
+        layout.trim_list.write_text(
+            f"{layout.trim_wav}/missing.wav|demo|ko|hello\n",
+            encoding="utf-8")
+        try:
+            remote.build_data_zip(cfg, layout, "demo600")
+            raise AssertionError("missing clip accepted")
+        except SoriError:
+            pass
+    # ssh shell-unsafe host values rejected
+    bad = {"hosts": {"train": {"kind": "ssh", "host": "pc;evil",
+                               "user": "", "remote_dir": "C:/x",
+                               "ssh_options": "", "venv_python": "py"}}}
+    try:
+        remote.Remote(bad, execute=False)
+        raise AssertionError("unsafe host accepted")
+    except SoriError:
+        pass
+
+
+def test_capture_and_import_option_guards():
+    import os
+    from sori import dataset
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        os.environ["FISH_REFERENCE_ID"] = "test-only"
+        helper = Path(td) / "h.py"
+        helper.write_text("pass\n", encoding="utf-8")
+        os.environ["FISH_HELPER"] = str(helper)
+        try:
+            for kwargs, needle in (
+                    ({"sentences_path": Path(td) / "nope.txt"},
+                     "not found"),):
+                try:
+                    dataset.capture(cfg, layout, **kwargs)
+                    raise AssertionError("missing sentences accepted")
+                except SoriError as e:
+                    assert needle in str(e)
+            empty = Path(td) / "empty.txt"
+            empty.write_text("# nothing\n", encoding="utf-8")
+            try:
+                dataset.capture(cfg, layout, empty)
+                raise AssertionError("empty sentences accepted")
+            except SoriError:
+                pass
+            wrong = Path(td) / "wrong.txt"
+            wrong.write_text("fr|calm|bonjour le monde ici\n",
+                             encoding="utf-8")
+            try:
+                dataset.capture(cfg, layout, wrong)
+                raise AssertionError("unknown language accepted")
+            except SoriError as e:
+                assert "fr" in str(e)
+        finally:
+            os.environ.pop("FISH_REFERENCE_ID", None)
+            os.environ.pop("FISH_HELPER", None)
+        for kwargs in ({"separate": True, "vocal_isolation_cmd": "x"},
+                       {"transcribe": "whisper",
+                        "transcribe_cmd": "x"},
+                       {"segment_min_s": 9, "segment_max_s": 3},
+                       {"diarize_threshold": 2.0}):
+            try:
+                dataset.import_audio(cfg, layout, "x.wav", "ko",
+                                     **kwargs)
+                raise AssertionError(f"bad import options {kwargs}")
+            except SoriError:
+                pass
+
+
+def test_score_dir_and_sweep_guards():
+    from sori import evaluate
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            evaluate.score_dir(Path(td) / "nope")
+            raise AssertionError("missing dir accepted")
+        except SoriError:
+            pass
+        try:
+            evaluate.score_dir(td)  # no wavs
+            raise AssertionError("empty dir accepted")
+        except SoriError:
+            pass
+        wavfile.write(str(Path(td) / "a-ko.wav"), 32000, _voice(150, 1))
+        rows = evaluate.score_dir(td, out=str(Path(td) / "s.json"))
+        data = json.loads(Path(rows[0]).read_text(encoding="utf-8"))
+        assert "speech_rate_cps" in data[0]
+        bad = Path(td) / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        try:
+            evaluate.score_dir(td, manifest_path=bad)
+            raise AssertionError("bad manifest accepted")
+        except SoriError:
+            pass
+
+
+def test_cli_import_new_options_parse():
+    parser = build_parser()
+    args = parser.parse_args(
+        ["import", "--character", "demo", "--input", "x.mp4",
+         "--language", "ko", "--subtitles", "x.srt", "--diarize",
+         "--speakers", "2", "--keep-speaker", "1",
+         "--segment-min-s", "2.5", "--segment-max-s", "6"])
+    assert args.subtitles == "x.srt" and args.diarize
+    assert args.speakers == 2 and args.keep_speaker == "1"
+
+
+
+def test_tts_gen_chdirs_into_checkout():
+    import os
+    from sori.tts import _gen
+    seen = {}
+
+    class FakeTTS:
+        _sori_gptsovits_dir = None
+
+        def run(self, req):
+            seen["cwd"] = os.getcwd()
+            yield 32000, np.zeros(3200, dtype=np.int16)
+    with tempfile.TemporaryDirectory() as td:
+        fake = FakeTTS()
+        fake._sori_gptsovits_dir = td
+        before = os.getcwd()
+        sr, y = _gen(fake, "hello", "zh", "ref.wav", "ref", "zh")
+        assert sr == 32000 and len(y) == 3200
+        assert Path(seen["cwd"]).resolve() == Path(td).resolve()
+        assert os.getcwd() == before
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

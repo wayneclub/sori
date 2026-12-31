@@ -58,10 +58,16 @@ def load_tts(gptsovits_dir, s1_weights, s2_weights, device="cpu"):
     os.chdir(gptsovits_dir)
     try:
         from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
-        return _build_tts(TTS, TTS_Config, gptsovits_dir,
-                          s1_weights, s2_weights, device)
+        tts = _build_tts(TTS, TTS_Config, gptsovits_dir,
+                         s1_weights, s2_weights, device)
     finally:
         os.chdir(cwd)
+    # Generation also resolves paths relative to cwd (Chinese G2PW:
+    # GPT_SoVITS/text/G2PWModel, lazily loaded on first zh request), so
+    # _gen chdirs back into the checkout. Without this, resident zh
+    # generation dies with FileNotFoundError G2PWModel_1.1.zip.
+    tts._sori_gptsovits_dir = str(gptsovits_dir)
+    return tts
 
 
 def _build_tts(TTS, TTS_Config, gptsovits_dir, s1_weights, s2_weights,
@@ -84,6 +90,22 @@ def _build_tts(TTS, TTS_Config, gptsovits_dir, s1_weights, s2_weights,
 def _gen(tts, text, lang, ref_wav, ref_text, ref_lang,
          temperature=0.8, top_k=15, top_p=1.0, seed=123,
          repetition_penalty=1.35):
+    import os
+    chunks, sr = [], None
+    cwd = os.getcwd()
+    gdir = getattr(tts, "_sori_gptsovits_dir", None)
+    if gdir:
+        os.chdir(gdir)
+    try:
+        return _gen_in_cwd(tts, text, lang, ref_wav, ref_text, ref_lang,
+                           temperature, top_k, top_p, seed,
+                           repetition_penalty)
+    finally:
+        os.chdir(cwd)
+
+
+def _gen_in_cwd(tts, text, lang, ref_wav, ref_text, ref_lang,
+                temperature, top_k, top_p, seed, repetition_penalty):
     chunks, sr = [], None
     for sr, audio in tts.run({
             "text": text, "text_lang": lang,

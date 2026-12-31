@@ -10,6 +10,8 @@ Win32_Process.Create (docs/PC-TRAINING.md).
 """
 import subprocess
 import sys
+
+from .errors import SoriError
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -83,7 +85,15 @@ def setup_pc(base, execute=False):
             if name.startswith("clone") and (base / "GPT-SoVITS").exists():
                 print("  (already cloned, skipping)")
                 continue
-            subprocess.run(cmd, check=True)
+            try:
+                subprocess.run(cmd, check=True)
+            except subprocess.CalledProcessError as e:
+                raise SoriError(f"setup step failed ({e.returncode}): "
+                                f"{name} (see output above; fix and "
+                                f"rerun -- completed steps are kept)")
+            except OSError as e:
+                raise SoriError(f"setup step could not start: {name}: "
+                                f"{e}")
     if not execute:
         print("\ndry-run only; pass --execute to run. Also install ffmpeg "
               "and put it on PATH (or <base>/tools/ffmpeg/bin).")
@@ -92,7 +102,11 @@ def setup_pc(base, execute=False):
 
 
 def download_pretrained(repo=".", with_v5=False):
-    from huggingface_hub import snapshot_download
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        raise SoriError("huggingface_hub missing; install it in the "
+                        "training venv first (sori setup-pc does)")
 
     repo = Path(repo).resolve()
     pm = repo / "GPT_SoVITS" / "pretrained_models"
@@ -121,16 +135,25 @@ def download_pretrained(repo=".", with_v5=False):
         urllib.request.urlretrieve(
             "https://huggingface.co/XXXXRT/GPT-SoVITS-Pretrained"
             "/resolve/main/G2PWModel.zip", zpath)
+        dest = (repo / "GPT_SoVITS" / "text").resolve()
         with zipfile.ZipFile(zpath) as z:
-            z.extractall(repo / "GPT_SoVITS" / "text")
+            for m in z.infolist():  # zip-slip guard (network download)
+                if not (dest / m.filename).resolve().is_relative_to(dest):
+                    raise SoriError(f"unsafe zip entry {m.filename}")
+            z.extractall(dest)
     required = ["v2Pro/s2Gv2ProPlus.pth", "v2Pro/s2Dv2ProPlus.pth",
                 "sv/pretrained_eres2netv2w24s4ep4.ckpt", "s1v3.ckpt",
                 "chinese-hubert-base/pytorch_model.bin",
                 "chinese-roberta-wwm-ext-large/pytorch_model.bin"]
+    missing = []
     for rel in required:
         p = pm / rel
         print(rel, p.exists(), p.stat().st_size if p.exists() else "-")
-        assert p.exists(), f"missing {rel}"
+        if not p.exists():
+            missing.append(rel)
+    if missing:
+        raise SoriError(f"pretrained download incomplete, missing: "
+                        f"{missing} (rerun to resume)")
     print("G2PWModel exists:", g2pw.exists())
     return 0
 

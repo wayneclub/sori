@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .errors import SoriError
 from .audio import find_tool
-from .metrics import naturalness, pareto, score_clip
+from .metrics import naturalness, pareto, rate_error_pct, score_clip
 
 
 def _gen_kwargs(cfg, temperature=None, top_k=None, seed=None):
@@ -42,6 +42,9 @@ def _load(cfg, layout, s1, s2, device):
 def _render(cfg, layout, tts, text, lang, **kw):
     from .tts import generate
     ref_wav, ref_text, ref_lang = _reference(cfg, layout, lang)
+    if not Path(ref_wav).is_file():
+        raise SoriError(f"reference clip for {ref_lang} not found: "
+                        f"{ref_wav} (put a clean 5-10 s clip there)")
     return generate(tts, text, lang, ref_wav, ref_text, ref_lang,
                     mode=cfg["generation"]["modes"].get(lang),
                     clause_pause_s=cfg["generation"]["clause_pause_s"],
@@ -51,6 +54,11 @@ def _render(cfg, layout, tts, text, lang, **kw):
 def sweep(cfg, layout, s1_list, s2_list, device="cuda",
           temperatures=(0.6, 0.8, 1.0), top_ks=(5, 15), seeds=(42, 123)):
     from .tts import save_wav
+    if not s1_list or not s2_list:
+        raise SoriError("sweep needs at least one --s1 and one --s2")
+    if not temperatures or not top_ks or not seeds:
+        raise SoriError("sweep grid is empty: temperatures/top_ks/"
+                        "seeds must each have at least one value")
     lang = cfg["languages"][0]
     text = cfg["audition"]["sentences"][lang]
     original = layout.resolve(cfg["audition"]["originals"][lang])
@@ -76,10 +84,12 @@ def sweep(cfg, layout, s1_list, s2_list, device="cuda",
                 "cosine": m.get("cosine_vs_original"),
                 "duration_s": m["duration_s"],
                 "silence_ratio": m["silence_ratio"],
-                "articulation_error_pct": round(
-                    100 * (m["articulation_cps"]
-                           / orig["articulation_cps"] - 1), 1)
-                if orig["articulation_cps"] else None,
+                "articulation_cps": m["articulation_cps"],
+                "speech_rate_cps": m["speech_rate_cps"],
+                "articulation_error_pct": rate_error_pct(
+                    m["articulation_cps"], orig["articulation_cps"]),
+                "speech_rate_error_pct": rate_error_pct(
+                    m["speech_rate_cps"], orig["speech_rate_cps"]),
                 "f0_error_pct": round(
                     100 * (m["f0"]["median"] / orig["f0"]["median"] - 1), 1)
                 if m["f0"] and orig["f0"] else None,
@@ -96,12 +106,29 @@ def sweep(cfg, layout, s1_list, s2_list, device="cuda",
     for r in front:
         artic = r["articulation_error_pct"]
         f0e = r["f0_error_pct"]
+        rate = r.get("speech_rate_error_pct")
         print(f"  {r['config']} cos={r['cosine']:.4f} "
               f"artic={artic:+.1f}% " if artic is not None else
               f"  {r['config']} cos={r['cosine']:.4f} artic=n/a ",
               end="")
-        print(f"f0={f0e:+.1f}%" if f0e is not None else "f0=n/a")
+        print((f"rate={rate:+.1f}% " if rate is not None
+               else "rate=n/a ")
+              + (f"f0={f0e:+.1f}%" if f0e is not None else "f0=n/a"))
     return [report]
+
+
+def _to_mp3(wav, mp3):
+    try:
+        subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error",
+                        "-i", str(wav), "-codec:a", "libmp3lame",
+                        "-q:a", "2", str(mp3)],
+                       check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        raise SoriError(f"ffmpeg mp3 conversion failed: "
+                        f"{(e.stderr or '')[-300:]}")
+    except OSError as e:
+        raise SoriError(f"could not run ffmpeg: {e} "
+                        f"(install ffmpeg and put it on PATH)")
 
 
 def audition(cfg, layout, label, s1, s2, device="cpu", **kw):
@@ -118,11 +145,14 @@ def audition(cfg, layout, label, s1, s2, device="cpu", **kw):
         wav = layout.audition / f"{label}-{lang}.wav"
         save_wav(wav, sr, y)
         mp3 = wav.with_suffix(".mp3")
-        subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(wav),
-                        "-codec:a", "libmp3lame", "-q:a", "2", str(mp3)],
-                       check=True)
-        m = score_clip(wav, text, original=layout.resolve(
-            cfg["audition"]["originals"][lang]))
+        _to_mp3(wav, mp3)
+        original_rel = cfg["audition"]["originals"].get(lang)
+        original = layout.resolve(original_rel) if original_rel else None
+        if original is not None and not original.is_file():
+            print(f"note: original for {lang} missing at {original}; "
+                  f"scoring without cosine comparison")
+            original = None
+        m = score_clip(wav, text, original=original)
         m["naturalness"] = naturalness(wav)
         m["mp3"] = str(mp3)
         table[lang] = m
@@ -136,18 +166,44 @@ def score_dir(directory, manifest_path=None, sv_ckpt=None,
               out="scores.json"):
     """Score WAVs where they are; ship JSON back, not WAVs."""
     directory = Path(directory)
-    manifest = (json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-                if manifest_path else {})
+    if not directory.is_dir():
+        raise SoriError(f"score directory not found: {directory}")
+    manifest = {}
+    if manifest_path:
+        if not Path(manifest_path).is_file():
+            raise SoriError(f"manifest not found: {manifest_path}")
+        try:
+            manifest = json.loads(
+                Path(manifest_path).read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise SoriError(f"manifest {manifest_path} is not valid "
+                            f"JSON: {e}")
+        if not isinstance(manifest, dict):
+            raise SoriError(f"manifest {manifest_path} must be a JSON "
+                            f"object with originals/texts/files")
     originals, texts = manifest.get("originals", {}), manifest.get("texts", {})
+    if not isinstance(originals, dict) or not isinstance(texts, dict):
+        raise SoriError("manifest originals/texts must be objects "
+                        "keyed by language")
     files = manifest.get("files") or [
         {"path": p.name, "lang": "zh" if "-zh" in p.name else "ko"}
         for p in sorted(directory.glob("*.wav"))]
+    if not files:
+        raise SoriError(f"no .wav files to score in {directory}")
     rows = []
     for item in files:
+        if not isinstance(item, dict) or not item.get("path"):
+            raise SoriError(f"manifest files entries need a 'path': "
+                            f"{item!r}")
         path = directory / item["path"]
-        lang = item["lang"]
+        if not path.is_file():
+            raise SoriError(f"manifest file not found: {path}")
+        lang = item.get("lang", "ko")
         text = item.get("text", texts.get(lang, ""))
         original = originals.get(lang)
+        if original and not (directory / original).is_file():
+            raise SoriError(f"manifest original not found: "
+                            f"{directory / original}")
         row = {"file": item["path"], "lang": lang}
         row.update(score_clip(path, text,
                               directory / original if original else None))
@@ -158,6 +214,7 @@ def score_dir(directory, manifest_path=None, sv_ckpt=None,
                 path, directory / original, sv_ckpt=sv_ckpt)
         rows.append(row)
         print(item["path"], json.dumps(row, ensure_ascii=False))
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(rows, ensure_ascii=False, indent=2),
                          encoding="utf-8")
     print(f"wrote {out} ({len(rows)} rows)")
@@ -169,9 +226,7 @@ def _save_output(output, sr, y):
     save_wav(output, sr, y)
     if str(output).endswith(".mp3"):
         tmp = str(output) + ".tmp.mp3"
-        subprocess.run([find_tool("ffmpeg"), "-y", "-v", "error", "-i", str(output),
-                        "-codec:a", "libmp3lame", "-q:a", "2", tmp],
-                       check=True)
+        _to_mp3(output, tmp)
         Path(tmp).replace(output)
 
 
@@ -227,7 +282,8 @@ def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
                 out = Path(out_dir) / f"benchmark-{lang}-resident{i}.wav"
                 save_wav(out, sr, y)
                 print(f"{lang} call{i}: load {stats['load_s']:.1f}s "
-                      f"gen {stats['gen_s']:.1f}s audio {len(y)/sr:.2f}s"
+                      f"gen {stats['gen_s']:.1f}s "
+                      f"audio {len(y)/sr if sr else 0:.2f}s"
                       f"{rss_s()} -> {out}")
         return []
     g = cfg["generation"]
@@ -240,9 +296,9 @@ def benchmark(cfg, layout, threads=4, out_dir="benchmark-out",
             continue
         t0 = time.time()
         sr, y = _render(cfg, layout, tts, text, lang)
-        dt, dur = time.time() - t0, len(y) / sr
+        dt, dur = time.time() - t0, (len(y) / sr if sr else 0)
         out = Path(out_dir) / f"benchmark-{lang}.wav"
         save_wav(out, sr, y)
-        print(f"{lang}: gen {dt:.1f}s audio {dur:.2f}s RTF {dt/dur:.1f}"
-              f"{rss_s()} -> {out}")
+        print(f"{lang}: gen {dt:.1f}s audio {dur:.2f}s "
+              f"RTF {dt/dur if dur else 0:.1f}{rss_s()} -> {out}")
     return []

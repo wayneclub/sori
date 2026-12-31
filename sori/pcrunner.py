@@ -116,16 +116,29 @@ class Runner:
                     if not (base / m.filename).resolve().is_relative_to(base):
                         raise ValueError(f"unsafe zip entry {m.filename}")
                 z.extractall(self.data)
-        lines = [l for l in (self.data / list_name)
+        list_path = self.data / list_name
+        if not list_path.exists():
+            raise FileNotFoundError(
+                f"train list not found: {list_path} (dataset zip "
+                f"missing or prepare ran before sync?)")
+        lines = [l for l in list_path
                  .read_text(encoding="utf-8").splitlines() if l]
         expected = self.cfg.get("expected_clips")
-        if expected:
-            assert len(lines) == int(expected), (len(lines), expected)
+        if expected and len(lines) != int(expected):
+            raise ValueError(f"expected {expected} clips, "
+                             f"list has {len(lines)}")
+        if not lines:
+            raise ValueError(f"empty train list: {list_path}")
         out, langs = [], {}
-        for line in lines:
-            path, spk, lang, text = line.split("|", 3)
+        for n, line in enumerate(lines, 1):
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                raise ValueError(f"{list_path}:{n}: expected "
+                                 f"path|speaker|lang|text")
+            path, spk, lang, text = parts
             wav = self.data / path
-            assert wav.exists(), path
+            if not wav.exists():
+                raise FileNotFoundError(f"clip not found: {wav}")
             langs[lang] = langs.get(lang, 0) + 1
             out.append(f"{wav}|{spk}|{lang}|{text}")
         (self.data / "train.list").write_text("\n".join(out) + "\n",
@@ -285,7 +298,13 @@ def main():
     ap.add_argument("stages", nargs="*",
                     help="subset of prepare preprocess s2 s1 audition")
     args = ap.parse_args()
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    try:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        ap.error(f"cannot read pc config {args.config}: {e}")
+    for key in ("base_dir", "data_dir", "exp_name"):
+        if not cfg.get(key):
+            ap.error(f"pc config missing required key {key!r}")
     runner = Runner(cfg)
     print(json.dumps(runner.plan(), indent=2))
     if args.dry_run:

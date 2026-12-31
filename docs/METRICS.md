@@ -19,6 +19,11 @@ baseline. Calibrated targets instead:
 - F0 median error <= 5%.
 - Articulation rate (chars per voiced second) error <= 5% ideal;
   parameter tuning alone plateaued around +13% in our case.
+- Speech rate (chars per total second, pauses included) error
+  <= 5% ideal (`metrics.speech_rate_error_pct_max`). The two rates
+  are a pair: articulation can look right while pauses inflate, and
+  speech rate can look right while words rush behind long pauses.
+  Score/sweep/audition report both, plus voiced/pause seconds.
 - Silence ratio within ~5 points of the original.
 - Naturalness proxies near original: F0 width (semitones), contour
   smoothness, pause placement, sentence-final lengthening/decay.
@@ -27,8 +32,10 @@ baseline. Calibrated targets instead:
 
 ## What to measure per variant
 
-Duration, silence ratio, articulation cps, F0 median/p10/p90,
-cosine vs original, naturalness proxies. Total duration alone lies:
+Duration, voiced/pause seconds, silence ratio, articulation cps,
+speech-rate cps, F0 median/p10/p90, cosine vs original, naturalness
+proxies. Rates use the clip's own sample rate and dtype (float/int32
+and non-32 kHz WAVs score correctly). Total duration alone lies:
 a render can match total length while rushing words and inflating
 pauses. Always split speech time from silence time.
 

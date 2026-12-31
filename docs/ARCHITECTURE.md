@@ -29,7 +29,10 @@ preprocess     dispatch   audition/    backup       clause rules
 
 Dataset sources are first-class adapters: Fish Audio capture
 (`dataset.py`, see CAPTURE.md) and supplied-recording import
-(yt-dlp/Demucs/faster-whisper behind the `import` extra).
+(yt-dlp/Demucs/faster-whisper behind the `import` extra, plus
+dependency-free subtitle-assisted segmentation and speaker
+clustering in `dataset.py`). Preprocess merges capture + import
+lists. Metrics report articulation and speech rate as a pair.
 Resident generation (`resident.py`): `sori serve` holds one loaded
 model behind a localhost JSON-lines socket with idle timeout;
 `generate --resident` auto-starts it and reloads only on weight
