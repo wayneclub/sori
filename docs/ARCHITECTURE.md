@@ -36,8 +36,21 @@ lists. Metrics report articulation and speech rate as a pair.
 Resident generation (`resident.py`): `sori serve` holds one loaded
 model behind a localhost JSON-lines socket with idle timeout;
 `generate --resident` auto-starts it and reloads only on weight
-change. The 0.1 numbered scripts and 0.2 wrappers were removed in
+change. Connections are threaded (ping/shutdown answer while a
+generation runs; generations serialize on the engine lock), shutdown
+waits for in-flight work, and ping reports the server's workspace
+root so a client never silently talks to a server started from a
+different workspace. The 0.1 numbered scripts and 0.2 wrappers were removed in
 0.3 — the CLI is the only entry point.
+Generation perf (`tts.py`, profiled 2026-12-30): CUDA loads
+pre-import upstream Accel and disable cuDNN (re-disabled per
+generation) because Accel's import force-enables cuDNN+benchmark
+and every new sentence length then pays 40-62 s of VITS conv
+autotune (varied sentences: ~1-2.2 s on RTX 4060 Ti after). A
+bounded multi-entry prompt cache plus a content-keyed sv_emb cache
+replace upstream's single-entry prompt cache / per-call sv_emb
+recomputation (~2.5 s per ko<->zh switch and 0.94-2.94 s per
+clause batch saved on CPU, bit-identical output).
 
 ## Stage flow (state machine)
 
@@ -80,6 +93,12 @@ characters/<name>/
   weights/  audition/  reports/  backup/
 characters/registry.json   known characters + active (local only)
 characters/_template/      the only tracked character folder
+
+Workspace root (`config.workspace_root`): `$SORI_HOME` if set, else
+the source checkout when running from one (editable install), else
+the nearest ancestor holding `characters/registry.json`, else the
+current directory. A plain `pip install .` therefore creates
+`characters/` in your workspace, never in site-packages.
 ```
 
 ## Machines

@@ -14,14 +14,59 @@ Legacy `config.yaml` (pre-0.2 flat layout) is still read and mapped
 onto this schema, so old character folders keep working.
 """
 import copy
+import os
 import re
 from pathlib import Path
 
 from .errors import ConfigError
 
-ROOT = Path(__file__).resolve().parent.parent
+
+def _is_checkout(path):
+    """A sori source checkout (editable install / running from repo):
+    characters live beside the package, as they always have."""
+    return (path / "pyproject.toml").is_file() \
+        and (path / "characters" / "_template").is_dir()
+
+
+def workspace_root(cwd=None, pkg_parent=None):
+    """Where characters/ lives.
+
+    Order: $SORI_HOME; the source checkout when running from one
+    (editable install); the nearest ancestor of the cwd that is a
+    checkout or already holds characters/registry.json; else the cwd
+    itself. The old rule (package parent) put characters inside
+    site-packages for a plain `pip install .` -- init-character
+    "worked" but created the user's data in the venv, where an
+    uninstall/upgrade would take the voice dataset with it."""
+    env = os.environ.get("SORI_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    pkg_parent = Path(pkg_parent).resolve() if pkg_parent \
+        else Path(__file__).resolve().parent.parent
+    if _is_checkout(pkg_parent):
+        return pkg_parent
+    cwd = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+    for cand in (cwd, *cwd.parents):
+        if _is_checkout(cand) \
+                or (cand / "characters" / "registry.json").is_file():
+            return cand
+    return cwd
+
+
+ROOT = workspace_root()
 CHARACTERS = ROOT / "characters"
 REGISTRY = CHARACTERS / "registry.json"
+
+# Shipped in code (not only characters/_template/) so a wheel install
+# still seeds a useful sentences.txt; a test keeps the two in sync.
+SENTENCES_EXAMPLE = """\
+# Format: lang|tag|sentence   (4-6 s sentences, internal clause pause,
+# varied wording, no near-duplicates; tag moods separately)
+ko|calm|오늘은 날씨가 좋아서 산책하기 딱 좋은 날이에요, 같이 걸을까요?
+ko|question|혹시 내일 시간 괜찮으세요, 같이 밥 먹으러 가요?
+zh|caring|今天辛苦了，先坐下來休息一下，我陪你聊聊天。
+zh|goodnight|晚安，早點休息，明天我再陪你說話。
+"""
 
 DEFAULTS = {
     "name": None,
@@ -140,6 +185,13 @@ def parse_yaml(text):
                 raise ConfigError(f"config line not 'key: value': "
                                   f"{lines[pos][1]!r}")
             key, val = key.strip(), val.strip()
+            if not key:
+                raise ConfigError(f"config line has an empty key: "
+                                  f"{lines[pos][1]!r}")
+            if val in ("|", ">", "|-", ">-", "|+", ">+"):
+                raise ConfigError(
+                    f"config key {key!r}: YAML block scalars ({val}) "
+                    f"are not supported; use a quoted one-line string")
             if key in out:
                 raise ConfigError(f"duplicate config key {key!r}")
             pos += 1
@@ -158,14 +210,31 @@ def parse_yaml(text):
                 out[key] = _scalar(val)
         return out
 
-    return parse_block(lines[0][0]) if lines else {}
+    if not lines:
+        return {}
+    out = parse_block(lines[0][0])
+    if pos < len(lines):
+        # inconsistent indentation used to silently drop the rest of
+        # the file (a section indented 4 then 2 lost the 2-space keys)
+        raise ConfigError(
+            f"config indentation error near {lines[pos][1]!r}: "
+            f"check the indent of this and the lines above it")
+    return out
 
 
 def _strip_comment(line):
     quote = None
     for i, ch in enumerate(line):
         if ch in "\"'":
-            quote = None if quote == ch else (quote or ch)
+            if quote == ch:
+                quote = None
+            elif quote is None:
+                # a quote only opens a quoted scalar at a value
+                # boundary; an apostrophe inside a word ("don't")
+                # must not swallow a following " # comment"
+                prev = line[:i].rstrip()
+                if not prev or prev[-1] in ":[,":
+                    quote = ch
         elif ch == "#" and quote is None and (i == 0 or line[i - 1] == " "):
             return line[:i]
     return line
@@ -192,6 +261,10 @@ def _split_inline(inner):
 
 
 def _scalar(v):
+    if v.startswith("[") and not v.endswith("]"):
+        raise ConfigError(f"unclosed inline list in config: {v!r}")
+    if v[:1] in ("\"", "'") and not (len(v) >= 2 and v[-1] == v[0]):
+        raise ConfigError(f"unclosed quoted string in config: {v!r}")
     if v.startswith("[") and v.endswith("]"):
         inner = v[1:-1].strip()
         return [_scalar(x.strip()) for x in _split_inline(inner)] if inner else []
@@ -200,7 +273,10 @@ def _scalar(v):
         if v[0] == '"':
             body = body.replace("\\\\", "\x00").replace('\\"', '"') \
                 .replace("\\n", "\n").replace("\\t", "\t") \
-                .replace("\x00", "\\")
+                .replace("\\r", "\r")
+            body = re.sub(r"\\u([0-9a-fA-F]{4})",
+                          lambda m: chr(int(m.group(1), 16)), body)
+            body = body.replace("\x00", "\\")
         else:
             body = body.replace("''", "'")  # YAML single-quote escape
         return body
@@ -245,7 +321,8 @@ def _fmt_scalar(v):
         needs = (v == "" or v != v.strip()
                  or v.lower() in ("true", "false", "null", "~", "none")
                  or v.startswith(("- ", "#", "[", "{", '"', "'"))
-                 or any(c in v for c in ":#[]{}'\"\n\t"))
+                 or any(c in v for c in ":#[]{}'\"\n\t")
+                 or any(ord(c) < 0x20 for c in v))
         if not needs:
             try:
                 float(v)
@@ -253,8 +330,12 @@ def _fmt_scalar(v):
             except ValueError:
                 pass
         if needs:
-            return '"' + v.replace("\\", "\\\\").replace('"', '\\"') \
-                .replace("\n", "\\n").replace("\t", "\\t") + '"'
+            esc = v.replace("\\", "\\\\").replace('"', '\\"') \
+                .replace("\n", "\\n").replace("\t", "\\t") \
+                .replace("\r", "\\r")
+            esc = "".join(c if ord(c) >= 0x20 else f"\\u{ord(c):04x}"
+                          for c in esc)
+            return '"' + esc + '"'
     return str(v)
 
 
@@ -318,6 +399,16 @@ def validate(cfg):
     in character.yaml produces a readable message, not a traceback.
     """
     p = []
+    if not isinstance(cfg, dict):
+        return [f"config must be a mapping, got {cfg!r}"]
+
+    def _sec(name):
+        v = cfg.get(name)
+        if v is not None and not isinstance(v, dict):
+            p.append(f"{name} must be a mapping, got {v!r}")
+            return {}
+        return v or {}
+
     if not cfg.get("name") or not isinstance(cfg.get("name"), str) \
             or not _NAME_RE.match(cfg.get("name") or ""):
         p.append("name is required and must use letters, digits, "
@@ -333,7 +424,7 @@ def validate(cfg):
             if isinstance(langs, list) else []
     if len(set(langs)) != len(langs):
         p.append(f"languages has duplicates: {langs}")
-    refs = cfg.get("references") or {}
+    refs = _sec("references")
     if isinstance(refs, dict):
         # every reference entry, not only configured languages: the
         # fallback in evaluate._reference can pick any of them, and a
@@ -352,13 +443,16 @@ def validate(cfg):
         elif not ref.get("text"):
             p.append(f"references.{lang}.text is required "
                      f"(exact sentence spoken in the reference clip)")
-    host = (cfg.get("hosts") or {}).get("train") or {}
+    host = _sec("hosts").get("train") or {}
+    if not isinstance(host, dict):
+        p.append(f"hosts.train must be a mapping, got {host!r}")
+        host = {}
     if host.get("kind") not in ("local", "ssh"):
         p.append("hosts.train.kind must be 'local' or 'ssh'")
     if host.get("kind") == "ssh" and not host.get("host"):
         p.append("hosts.train.host is required when kind is 'ssh' "
                  "(SSH alias/hostname you control; stays local)")
-    t = cfg.get("training") or {}
+    t = _sec("training")
     if t.get("base_model") != "v2ProPlus":
         p.append(f"training.base_model must be 'v2ProPlus' (the only "
                  f"supported base; other values were silently ignored), "
@@ -378,7 +472,7 @@ def validate(cfg):
             if _is_int(t.get(ep)) and max(v) > t[ep]:
                 p.append(f"training.{k} max {max(v)} exceeds training.{ep} "
                          f"{t[ep]} (checkpoint would never be written)")
-    g = cfg.get("generation") or {}
+    g = _sec("generation")
     if g.get("text_split_method") != "cut5":
         p.append("generation.text_split_method must be 'cut5' "
                  "(cut1 compresses pauses; see docs/LESSONS.md)")
@@ -410,7 +504,7 @@ def validate(cfg):
     if g.get("device") not in ("cpu", "cuda"):
         p.append(f"generation.device must be 'cpu' or 'cuda', "
                  f"got {g.get('device')!r}")
-    pp = cfg.get("preprocess") or {}
+    pp = _sec("preprocess")
     for k in ("head_s", "tail_s", "internal_cap_s"):
         if not _is_num(pp.get(k)) or pp[k] < 0:
             p.append(f"preprocess.{k} must be a non-negative number, "
@@ -418,14 +512,14 @@ def validate(cfg):
     if not _is_num(pp.get("target_voiced_rms_db")) \
             or not (-60 <= pp["target_voiced_rms_db"] <= 0):
         p.append("preprocess.target_voiced_rms_db must be in [-60, 0]")
-    cap = cfg.get("capture") or {}
+    cap = _sec("capture")
     if not _is_int(cap.get("parallel")) or not (1 <= cap["parallel"] <= 16):
         p.append(f"capture.parallel must be an integer in [1, 16], "
                  f"got {cap.get('parallel')!r}")
     if not _is_num(cap.get("speed")) or not (0.5 <= cap["speed"] <= 2.0):
         p.append(f"capture.speed must be a number in [0.5, 2.0], "
                  f"got {cap.get('speed')!r}")
-    m = cfg.get("metrics") or {}
+    m = _sec("metrics")
     for k in ("cosine_min", "heldout_cosine_avg_min"):
         if not _is_num(m.get(k)) or not (-1 <= m[k] <= 1):
             p.append(f"metrics.{k} must be a number in [-1, 1], got {m.get(k)!r}")
@@ -433,8 +527,10 @@ def validate(cfg):
               "speech_rate_error_pct_max", "silence_ratio_delta_max"):
         if not _is_num(m.get(k)) or m[k] < 0:
             p.append(f"metrics.{k} must be a non-negative number, got {m.get(k)!r}")
-    aud = cfg.get("audition") or {}
+    aud = _sec("audition")
     held = aud.get("heldout") or {}
+    if not isinstance(held, dict):
+        p.append(f"audition.heldout must be a mapping, got {held!r}")
     if isinstance(held, dict):
         for lang, v in held.items():
             if not isinstance(v, list) \
@@ -442,6 +538,8 @@ def validate(cfg):
                 p.append(f"audition.heldout.{lang} must be a list of "
                          f"sentences, got {v!r}")
     combos = aud.get("combos") or {}
+    if not isinstance(combos, dict):
+        p.append(f"audition.combos must be a mapping, got {combos!r}")
     if isinstance(combos, dict):
         for name, v in combos.items():
             if not isinstance(v, list) or len(v) != 2 \
@@ -460,12 +558,14 @@ def validate(cfg):
             ("paths", ("gptsovits_dir", "fish_helper")),
             ("generation", ("s1_weights", "s2_weights")),
             ("capture", ("model",))):
-        sec = cfg.get(section) or {}
+        sec = _sec(section)
         for k in keys:
             if not isinstance(sec.get(k), str) or not sec.get(k):
-                if section == "paths" and k == "fish_helper":
+                if section == "paths" and k == "fish_helper" \
+                        and sec.get(k) == "":
                     continue  # optional; env var can supply it
-                p.append(f"{section}.{k} must be a non-empty string, "
+                p.append(f"{section}.{k} must be a "
+                         f"{'string' if k == 'fish_helper' else 'non-empty string'}, "
                          f"got {sec.get(k)!r}")
     for k in ("host", "user", "remote_dir", "ssh_options",
               "venv_python"):
@@ -499,6 +599,12 @@ def _legacy_to_schema(old, name):
                          ("train_ssh_options", "ssh_options")):
         if old.get(old_k):
             host[new_k] = old[old_k]
+    for key in ("train", "generate", "audition"):
+        if old.get(key) is not None \
+                and not isinstance(old.get(key), dict):
+            raise ConfigError(
+                f"legacy config.yaml {key} must be a mapping, "
+                f"got {old.get(key)!r}")
     cfg["training"] = old.get("train", {}) or {}
     gen = old.get("generate", {}) or {}
     for lang in ("ko", "zh"):

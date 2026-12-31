@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import (CHARACTERS, REGISTRY, Layout, character_dir,
-                     list_characters, load_character, template_yaml)
+from .config import (REGISTRY, SENTENCES_EXAMPLE, Layout,
+                     character_dir, list_characters, load_character,
+                     template_yaml)
 from .errors import SoriError
 from .state import State
 
@@ -24,12 +25,19 @@ def _registry():
     if REGISTRY.is_file():
         try:
             reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
-            if isinstance(reg, dict) \
-                    and isinstance(reg.get("characters"), dict):
-                reg.setdefault("active", None)
-                return reg
-        except ValueError:
-            pass
+        except (ValueError, OSError) as e:
+            # never silently reset: the next _register/_save would
+            # overwrite the file and lose every character + active
+            raise SoriError(f"registry {REGISTRY} is unreadable "
+                            f"({e}); fix or remove it, then rerun")
+        if not isinstance(reg, dict) \
+                or not isinstance(reg.get("characters"), dict) \
+                or reg.get("active") is not None \
+                and not isinstance(reg.get("active"), str):
+            raise SoriError(f"registry {REGISTRY} has an unexpected "
+                            f"shape; fix or remove it, then rerun")
+        reg.setdefault("active", None)
+        return reg
     return {"characters": {}, "active": None}
 
 
@@ -76,10 +84,11 @@ def cmd_init_character(args):
         # edited character.yaml (that would destroy the user's config)
         layout.config.write_text(template_yaml(args.name), encoding="utf-8")
     if not layout.sentences.is_file():
-        example = CHARACTERS / "_template" / "sentences.example.txt"
-        layout.sentences.write_text(
-            example.read_text(encoding="utf-8") if example.is_file()
-            else "# lang|tag|sentence\n", encoding="utf-8")
+        # from the package constant, not characters/_template/:
+        # a wheel install has no _template and used to seed an
+        # empty header-only sentences.txt
+        layout.sentences.write_text(SENTENCES_EXAMPLE,
+                                    encoding="utf-8")
     _register(args.name)
     print(f"initialized {base}\n"
           f"  edit character.yaml (paths, hosts, references, sentences)\n"
@@ -287,13 +296,14 @@ def cmd_doctor(args):
             __import__(mod)
             check(f"python module {mod}", True)
         except ImportError:
-            check(f"python module {mod}", False, "pip install -r requirements.txt")
+            check(f"python module {mod}", False,
+                  "pip install . (from the sori checkout)")
     for mod in ("librosa", "torch"):
         try:
             __import__(mod)
             check(f"optional module {mod}", True)
-        except ImportError:
-            print(f"warn optional module {mod} missing "
+        except Exception:
+            print(f"warn optional module {mod} missing/broken "
                   f"(metrics F0 / generation need it)")
     for mod, extra in (("yt_dlp", "import"), ("faster_whisper", "import"),
                        ("demucs", "import")):
@@ -302,7 +312,8 @@ def cmd_doctor(args):
             check(f"optional module {mod}", True)
         else:
             print(f"warn optional module {mod} missing "
-                  f"(sori import extras: pip install 'sori[{extra}]')")
+                  f"(sori[{extra}] extra; from a checkout: "
+                  f"pip install '.[{extra}]')")
     # GPU / CUDA (training + sweep); absence is fine for CPU generation
     try:
         import torch
@@ -313,8 +324,8 @@ def cmd_doctor(args):
                   "CPU generation still works). If this is the training "
                   "PC, torch may be a CPU build: reinstall from the "
                   "CUDA index, see docs/INSTALL.md")
-    except ImportError:
-        print("warn torch missing; GPU check skipped")
+    except Exception:
+        print("warn torch missing/broken; GPU check skipped")
     smi = shutil.which("nvidia-smi")
     if smi:
         check("nvidia-smi", True)
@@ -369,34 +380,43 @@ def _metrics_summary(layout):
     if sweep.is_file():
         try:
             data = json.loads(sweep.read_text(encoding="utf-8"))
+            import math
             rows = [r for r in data.get("rows", [])
                     if isinstance(r, dict)
-                    and isinstance(r.get("cosine"), (int, float))]
+                    and isinstance(r.get("cosine"), (int, float))
+                    and not isinstance(r.get("cosine"), bool)
+                    and math.isfinite(r["cosine"])]
             if rows:
                 best = max(rows, key=lambda r: r["cosine"])
                 artic = best.get("articulation_error_pct")
                 artic_s = (f" artic={artic:+.1f}%"
                            if isinstance(artic, (int, float))
-                           and not isinstance(artic, bool) else "")
+                           and not isinstance(artic, bool)
+                           and math.isfinite(artic) else "")
                 rate = best.get("speech_rate_error_pct")
                 rate_s = (f" rate={rate:+.1f}%"
                           if isinstance(rate, (int, float))
-                          and not isinstance(rate, bool) else "")
+                          and not isinstance(rate, bool)
+                          and math.isfinite(rate) else "")
                 bits.append(f"sweep best cos={best['cosine']:.3f}"
                             f"{artic_s}{rate_s} "
                             f"({best.get('config', '?')})")
-        except (ValueError, KeyError, AttributeError, TypeError):
+        except (ValueError, KeyError, AttributeError, TypeError,
+                OSError):
             pass
     for f in sorted(reports.glob("*-metrics.json")):
         try:
             table = json.loads(f.read_text(encoding="utf-8"))
-        except ValueError:
+        except (ValueError, OSError):
             continue
         if not isinstance(table, dict):
             continue
         for lang, m in table.items():
             cos = m.get("cosine_vs_original") if isinstance(m, dict) else None
-            if cos is not None:
+            import math
+            if isinstance(cos, (int, float)) \
+                    and not isinstance(cos, bool) \
+                    and math.isfinite(cos):
                 bits.append(f"{f.stem} {lang} cos={cos:.3f}")
     return "; ".join(bits) or None
 
@@ -471,7 +491,7 @@ def build_parser():
     p.add_argument("--transcribe-cmd",
                    help="command template with {input}, transcript on stdout")
     p.add_argument("--separate", action="store_true",
-                   help="Demucs vocal isolation (pip install 'sori[import]')")
+                   help="Demucs vocal isolation (sori[import] extra)")
     p.add_argument("--transcribe", choices=["whisper"],
                    help="faster-whisper transcripts (sori[import] extra)")
     p.add_argument("--whisper-model", default="small")
@@ -612,6 +632,13 @@ def main(argv=None):
     try:
         return args.fn(args)
     except SoriError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        return 2
+    except OSError as e:
+        # unwritable workspace, vanished file, full disk: a clean
+        # message, not a traceback (fresh installs hit these first)
         print(f"error: {e}", file=sys.stderr)
         return 2
 

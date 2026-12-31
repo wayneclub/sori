@@ -54,7 +54,7 @@ Real speech you supply — files, or URLs you provide. sori never
 searches for voice sources; only use voices you have the right to use.
 
 ```bash
-pip install 'sori[import]'     # yt-dlp + faster-whisper + demucs
+pip install '.[import]'     # from a checkout: yt-dlp + faster-whisper + demucs
 sori import --character mycharacter --input ~/rec/session.mp4 --language ko
 sori import --character mycharacter --input "https://..." --language ko \
             --separate --transcribe whisper

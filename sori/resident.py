@@ -14,8 +14,6 @@ import sys
 import threading
 import time
 import traceback
-from pathlib import Path
-
 from .errors import SoriError
 
 DEFAULT_PORT = 18765
@@ -77,17 +75,30 @@ class ResidentEngine:
                 sig(g["s1_weights"]), sig(g["s2_weights"]), device)
 
     def generate(self, cfg, layout, text, language, device=None):
-        """Return (sr, samples, stats). Reloads only on weight change."""
+        """Return (sr, samples, stats). Reloads only on weight change.
+
+        Thread-safe: concurrent calls serialize on the engine lock
+        (one model, one render at a time); a failed load/render
+        leaves the previously loaded model usable."""
+        if not isinstance(text, str) or not text.strip():
+            raise SoriError("generate text must be non-empty")
+        if not isinstance(language, str) or not language:
+            raise SoriError(f"language is required, got {language!r}")
         device = device or cfg["generation"]["device"]
+        if device not in ("cpu", "cuda"):
+            raise SoriError(f"device must be 'cpu' or 'cuda', "
+                            f"got {device!r}")
         with self.lock:
             key = self.key_for(cfg, layout, device)
             load_s = 0.0
+            loaded = False
             if key != self._key:
                 t0 = time.time()
                 loader = self._loader or self._default_loader
                 self._tts = loader(cfg, layout, device)
                 self._key = key
                 self.loads += 1
+                loaded = True
                 load_s = time.time() - t0
             t0 = time.time()
             renderer = self._renderer or self._default_renderer
@@ -95,7 +106,7 @@ class ResidentEngine:
             return sr, y, {"load_s": round(load_s, 2),
                            "gen_s": round(time.time() - t0, 2),
                            "loads": self.loads,
-                           "resident": load_s == 0.0}
+                           "resident": not loaded}
 
 
 def _handle(engine, req):
@@ -110,16 +121,25 @@ def _handle(engine, req):
         if not isinstance(req[field], str):
             raise SoriError(f"request field {field!r} must be a string, "
                             f"got {req[field]!r}")
+    if not req["text"].strip():
+        raise SoriError("request field 'text' must be non-empty")
     for field in ("language", "device"):
         if req.get(field) is not None \
-                and not isinstance(req[field], str):
-            raise SoriError(f"request field {field!r} must be a string, "
-                            f"got {req[field]!r}")
+                and (not isinstance(req[field], str)
+                     or not req[field]):
+            raise SoriError(f"request field {field!r} must be a "
+                            f"non-empty string, got {req[field]!r}")
+    if req.get("force") is not None \
+            and not isinstance(req["force"], bool):
+        # bool("false") is True: a string force would bypass the
+        # approval stage check
+        raise SoriError(f"request field 'force' must be true/false, "
+                        f"got {req['force']!r}")
     if req.get("device") not in (None, "cpu", "cuda"):
         raise SoriError(f"device must be 'cpu' or 'cuda', "
                         f"got {req['device']!r}")
     cfg, layout = load_character(req["character"])
-    State(layout).require("generate", force=bool(req.get("force")))
+    State(layout).require("generate", force=req.get("force") or False)
     sr, y, stats = engine.generate(cfg, layout, req["text"],
                                    req.get("language", "ko"),
                                    device=req.get("device"))
@@ -132,8 +152,18 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
           engine=None, handler=None):
     """Foreground JSON-lines server on 127.0.0.1. One request per line:
     {"character","text","language","output","device"?,"force"?}
-    Replies one JSON line. {"ping":true} -> {"ok":true,"pong":true}.
-    Exits after idle_timeout_s without a request (0 = never)."""
+    Replies one JSON line. {"ping":true} -> {"ok":true,"pong":true,
+    "root":<workspace>} (root lets clients detect a server started
+    from a different workspace). {"shutdown":true} stops gracefully:
+    in-flight generations finish first.
+    Exits after idle_timeout_s without a request (0 = never; ping
+    does not reset the timer).
+
+    Each connection runs on its own thread, so ping/shutdown answer
+    while a generation is running and a client that connects but
+    never sends a line cannot wedge the server; generations
+    themselves serialize on the engine lock."""
+    from .config import workspace_root
     _check_port(port)
     _check_idle(idle_timeout_s)
     engine = engine or ResidentEngine()
@@ -147,66 +177,109 @@ def serve(port=DEFAULT_PORT, idle_timeout_s=DEFAULT_IDLE_TIMEOUT_S,
         raise SoriError(f"cannot listen on 127.0.0.1:{port}: {e} "
                         f"(another resident server already running? "
                         f"stop it with: sori serve --stop --port {port})")
-    srv.listen(5)
-    srv.settimeout(1.0)
+    srv.listen(16)
+    srv.settimeout(0.5)
     print(f"sori serve listening on 127.0.0.1:{port} "
           f"(idle timeout {idle_timeout_s}s)", flush=True)
-    last = time.time()
+    state = {"last": time.time(), "active": 0, "shutdown": False}
+    cond = threading.Condition()
+
+    def reply(conn, resp):
+        try:
+            payload = (json.dumps(resp) + "\n").encode("utf-8")
+        except (TypeError, ValueError):
+            # a non-serializable handler reply used to kill the
+            # whole server in the send path
+            payload = b'{"ok": false, "error": "internal: reply ' \
+                      b'not JSON serializable"}\n'
+        try:
+            conn.sendall(payload)
+        except OSError:
+            pass  # client went away; keep serving
+
+    def handle_conn(conn):
+        with conn:
+            # the request line itself arrives immediately; 30 s is
+            # generous and bounds a silent/partial-line client
+            conn.settimeout(30)
+            try:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if len(data) > 1_000_000:  # capped JSON line
+                        raise SoriError("request too large (>1 MB)")
+                line = data.split(b"\n", 1)[0]
+                req = json.loads(line.decode("utf-8"))
+                if not isinstance(req, dict):
+                    raise SoriError("request must be a JSON object")
+                if req.get("ping") is True:
+                    reply(conn, {"ok": True, "pong": True,
+                                 "root": str(workspace_root())})
+                    return  # ping does not reset the idle timer
+                if req.get("shutdown") is True:
+                    reply(conn, {"ok": True, "shutdown": True})
+                    with cond:
+                        state["shutdown"] = True
+                        cond.notify_all()
+                    return
+                with cond:
+                    state["active"] += 1
+                    state["last"] = time.time()
+                try:
+                    resp = handler(req)
+                finally:
+                    with cond:
+                        state["active"] -= 1
+                        state["last"] = time.time()
+                        cond.notify_all()
+                if not isinstance(resp, dict):
+                    resp = {"ok": False,
+                            "error": f"handler reply is not an "
+                                     f"object: {resp!r}"}
+                reply(conn, resp)
+            except Exception as e:  # report, keep serving
+                tb = traceback.format_exc(limit=5)
+                print(tb, flush=True)
+                reply(conn, {"ok": False,
+                             "error": f"{type(e).__name__}: {e}",
+                             "traceback": tb[-2000:]})
+
     try:
         while True:
+            with cond:
+                if state["shutdown"] and state["active"] == 0:
+                    print("shutdown requested; exiting", flush=True)
+                    return 0
+                idle_for = time.time() - state["last"]
+                if idle_timeout_s and state["active"] == 0 \
+                        and not state["shutdown"] \
+                        and idle_for > idle_timeout_s:
+                    print("idle timeout; exiting", flush=True)
+                    return 0
             try:
                 conn, _ = srv.accept()
             except socket.timeout:
-                if idle_timeout_s and time.time() - last > idle_timeout_s:
-                    print("idle timeout; exiting", flush=True)
-                    return 0
                 continue
-            with conn:
-                conn.settimeout(600)  # a silent client must not wedge us
-                try:
-                    data = b""
-                    while not data.endswith(b"\n"):
-                        chunk = conn.recv(65536)
-                        if not chunk:
-                            break
-                        data += chunk
-                        if len(data) > 1_000_000:  # capped JSON line
-                            raise SoriError("request too large (>1 MB)")
-                    req = json.loads(data.decode("utf-8"))
-                    if not isinstance(req, dict):
-                        raise SoriError("request must be a JSON object")
-                    if req.get("ping"):
-                        resp = {"ok": True, "pong": True}
-                        # ping does not reset the idle timer
-                    elif req.get("shutdown"):
-                        conn.sendall(b'{"ok": true, "shutdown": true}\n')
-                        print("shutdown requested; exiting", flush=True)
-                        return 0
-                    else:
-                        last = time.time()
-                        resp = handler(req)
-                        last = time.time()
-                except Exception as e:  # report, keep serving
-                    tb = traceback.format_exc(limit=5)
-                    print(tb, flush=True)
-                    resp = {"ok": False,
-                            "error": f"{type(e).__name__}: {e}",
-                            "traceback": tb[-2000:]}
-                try:
-                    conn.sendall((json.dumps(resp) + "\n")
-                                 .encode("utf-8"))
-                except OSError:
-                    pass  # client went away; keep serving
+            except OSError:
+                if state["shutdown"]:
+                    continue
+                raise
+            threading.Thread(target=handle_conn, args=(conn,),
+                             daemon=True).start()
     finally:
         srv.close()
-
 
 def request(req, port=DEFAULT_PORT, timeout=600):
     """One JSON-lines request. Connection errors stay OSError (callers
     probe with them); a malformed reply is a SoriError."""
     _check_port(port)
+    import math
     if not isinstance(timeout, (int, float)) \
-            or isinstance(timeout, bool) or timeout <= 0:
+            or isinstance(timeout, bool) \
+            or not math.isfinite(timeout) or timeout <= 0:
         raise SoriError(f"timeout must be a positive number, "
                         f"got {timeout!r}")
     with socket.create_connection(("127.0.0.1", port),
@@ -240,20 +313,38 @@ def ensure_server(port=DEFAULT_PORT,
     """Start `sori serve` detached if nothing answers on the port."""
     _check_port(port)
     _check_idle(idle_timeout_s)  # else the spawned server dies at once
-    if not isinstance(wait_s, (int, float)) or wait_s <= 0:
+    import math
+    if not isinstance(wait_s, (int, float)) \
+            or isinstance(wait_s, bool) \
+            or not math.isfinite(wait_s) or wait_s <= 0:
+        # wait_s=nan spawned a server then immediately gave up on
+        # it, leaking a resident process nobody tracked
         raise SoriError(f"wait_s must be positive, got {wait_s!r}")
+    from .config import workspace_root
+    root = str(workspace_root())
+
+    def _pong_ok(resp):
+        if not resp.get("pong"):
+            return False
+        if resp.get("root") != root:
+            raise SoriError(
+                f"resident server on port {port} serves a different "
+                f"workspace ({resp.get('root')!r} != {root!r}); stop "
+                f"it (sori serve --stop --port {port}) or choose "
+                f"another --port")
+        return True
+
     try:
-        if request({"ping": True}, port=port, timeout=2).get("pong"):
+        if _pong_ok(request({"ping": True}, port=port, timeout=2)):
             return False
         raise SoriError(f"port {port} answers but is not a sori "
                         f"resident server; choose another --port")
     except TimeoutError:
-        # connected but no pong: a resident server busy generating
-        # (requests are served one at a time) -- spawning a second
-        # server on the same port would just fail to bind
-        raise SoriError(f"resident server on port {port} is busy or "
-                        f"not answering; wait for the current "
-                        f"generation, or stop it: "
+        # connected but no pong (ping answers even while a
+        # generation runs, so this is wedged or not sori): spawning
+        # a second server on the same port would just fail to bind
+        raise SoriError(f"resident server on port {port} is not "
+                        f"answering ping; stop it: "
                         f"sori serve --stop --port {port}")
     except OSError:
         pass
@@ -266,16 +357,19 @@ def ensure_server(port=DEFAULT_PORT,
                                    | subprocess.CREATE_NEW_PROCESS_GROUP)
     else:
         kwargs["start_new_session"] = True
+    import os
+    env = {**os.environ, "SORI_HOME": root}
     proc = subprocess.Popen(
         [sys.executable, "-m", "sori", "serve", "--port", str(port),
          "--idle-timeout", str(idle_timeout_s)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        cwd=str(Path(__file__).resolve().parent.parent), **kwargs)
+        stdin=subprocess.DEVNULL, env=env,
+        cwd=root, **kwargs)
     deadline = time.time() + wait_s
     while time.time() < deadline:
         try:
-            if request({"ping": True}, port=port, timeout=2).get("pong"):
+            if _pong_ok(request({"ping": True}, port=port,
+                                timeout=2)):
                 return True
         except OSError:
             if proc.poll() is not None:

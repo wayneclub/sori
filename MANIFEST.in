@@ -1,0 +1,7 @@
+# sdist must be a usable fresh checkout: docs, template and tests
+# were absent without this (setuptools only ships package files)
+include README.md CHANGELOG.md LICENSE requirements.txt
+recursive-include docs *.md
+recursive-include characters/_template *
+recursive-include tests *.py
+global-exclude *.pyc

@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.3.5 — 2026-12-30
+
+Deeper audit: config/import/capture fuzzing, resident concurrency,
+fresh-user install simulation (clean venv, non-editable install),
+plus a generation-latency profiling pass (VM CPU + RTX 4060 Ti CUDA).
+
+- Packaging (the big one): a plain `pip install .` put `characters/`
+  inside site-packages (package-parent rule), seeded a header-only
+  `sentences.txt` (no `_template` in the wheel), and shipped no
+  `pc_config.example.json`. Workspace root is now `$SORI_HOME`, else
+  the source checkout (editable), else the nearest ancestor with
+  `characters/registry.json`, else the cwd; the sentences example
+  ships in code, the JSON example is package-data, `MANIFEST.in`
+  makes the sdist a usable checkout (docs/template/tests), and the
+  license is a PEP 639 SPDX expression (no build deprecation).
+  Extras hints say `pip install '.[import]'` from a checkout instead
+  of `pip install 'sori[import]'` (which would resolve elsewhere).
+  CI gains a fresh-user non-editable install smoke.
+- Resident: connections are threaded — ping/shutdown answer while a
+  generation runs (they queued behind it, and a client that never
+  sent a newline wedged the server for the 600 s socket timeout);
+  generations still serialize on the engine lock, shutdown waits for
+  in-flight work, a non-serializable reply no longer kills the
+  server, ping reports the workspace root and `generate --resident`
+  refuses a server from a different workspace. Request validation:
+  `force` must be a boolean (`"false"` bypassed the approval check),
+  empty language/text rejected, NaN/inf timeouts are clean errors
+  (`wait_s=nan` spawned a server then leaked it). Engine rejects bad
+  text/device before loading; failed load/render keeps the old model.
+- Config fuzz: inconsistent indentation silently dropped the rest
+  of the file; unclosed quotes/lists, empty keys and block scalars
+  now error; an apostrophe ("don't") no longer swallows a trailing
+  comment; dump->parse round-trips CR/control characters;
+  `validate()` never crashes on bad section types and rejects a
+  non-string `paths.fish_helper` (crashed capture downstream) and
+  non-mapping `audition.heldout`/`combos`; legacy `config.yaml`
+  non-mapping sections error cleanly.
+- Capture/import fuzz: BOM in `sentences.txt` poisoned the first
+  language code; non-UTF-8 sentences/transcripts.todo tracebacked;
+  a multi-line transcript corrupted the pipe-delimited train list;
+  corrupt import list/todo now fail before clips are cut, and a
+  failed import rolls back its clips instead of leaving orphans
+  that block their indices forever. `keep_speaker=True`/`1.5`,
+  boolean thresholds/segment bounds, empty whisper model and
+  non-string capture model are rejected; uppercase `HTTPS://` URLs
+  are URLs; `--speakers` greater than the clip count errors instead
+  of keeping exactly one clip.
+- Generation perf (profiled, bit-identical where cached): CUDA
+  loads pre-import upstream Accel and disable cuDNN (re-disabled
+  before each generation) -- Accel's import force-enabled cuDNN +
+  benchmark, so every NEW sentence length paid 40-62 s of conv
+  autotune in VITS while exact repeats looked fast (~1 s); varied
+  sentences now run ~1-2.2 s on an RTX 4060 Ti with no measured
+  cosine loss. A bounded multi-entry prompt cache (keyed by
+  reference path/text/language + file signature) replaces
+  upstream's single-entry cache, saving ~2.5 s per ko<->zh
+  reference switch on CPU, and a content-keyed sv_emb cache saves
+  the 0.94-2.94 s speaker-embedding recomputation upstream did on
+  every run() call; both fall back to upstream behaviour on any
+  cache error, and a reference replaced in place invalidates
+  instead of serving stale prompt tensors.
+- Metrics: `speaker_cosine` works standalone again (it always
+  returned None outside the GPT-SoVITS checkout cwd: the eres2net
+  path was cwd-derived, the checkpoint path was passed as the
+  model's `block` argument, and the raw waveform was fed as fbank
+  features). The eres2net dir is now derived from the checkpoint
+  location, the model is built as upstream does
+  (baseWidth=24/scale=4/expansion=4 + Kaldi fbank + forward3),
+  and clips are read/resampled with scipy -- no torchaudio/FFmpeg
+  needed for scoring.
+- State/registry: concurrent stage records merge instead of
+  last-writer-wins losing a stage; state tmp file is per-process;
+  a corrupt `registry.json` errors instead of silently resetting
+  (the next save made the loss permanent); `sori status` tolerates
+  hand-edited metric values; CLI filesystem errors are clean
+  messages, not tracebacks.
+
 ## 0.3.4 — 2026-12-30
 
 Full audit + performance pass. Measured on this VM (5 s clips,

@@ -1,13 +1,15 @@
 [build-system]
-requires = ["setuptools>=61"]
+# >=77 for the PEP 639 SPDX license expression below (the old
+# license = {text = ...} table is deprecated and warned on build)
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sori"
-version = "0.3.4"
+version = "0.3.5"
 description = "Automated local voice-clone training: capture, preprocess, fine-tune GPT-SoVITS, sweep with objective metrics, generate locally."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "scipy>=1.11"]
 
@@ -20,3 +22,8 @@ sori = "sori.cli:main"
 
 [tool.setuptools]
 packages = ["sori"]
+
+[tool.setuptools.package-data]
+# pc_config.example.json was missing from the wheel (only .py files
+# shipped), so the documented example did not exist after install
+sori = ["*.json"]

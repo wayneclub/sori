@@ -17,6 +17,9 @@ from pathlib import Path
 from .audio import sha256
 from .errors import SoriError
 
+# package parent (checkout root or site-packages): only used to
+# find the sori/*.py files to sync; character data lives under
+# config.workspace_root(), never assumed to be here
 ROOT = Path(__file__).resolve().parent.parent
 STAGES = ["prepare", "preprocess", "s2", "s1", "audition"]
 
@@ -248,7 +251,8 @@ def train(cfg, layout, execute=False, stages=None, skip_sync=False):
         cmd = [sys.executable, "-m", "sori.pcrunner", "--config",
                str(cfg_path), *stages]
         print("+", " ".join(cmd))
-        r = subprocess.run(cmd, cwd=ROOT)
+        from .config import workspace_root
+        r = subprocess.run(cmd, cwd=workspace_root())
         if r.returncode != 0:
             raise SoriError(f"training failed ({r.returncode})")
         return [layout.weights]

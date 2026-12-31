@@ -92,6 +92,9 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
         raise SoriError("set FISH_HELPER (or paths.fish_helper) to your "
                         "Fish Audio helper script")
     model = model or cfg["capture"]["model"]
+    if not isinstance(model, str) or not model.strip():
+        raise SoriError(f"capture model must be a non-empty string, "
+                        f"got {model!r}")
     parallel = parallel if parallel is not None \
         else cfg["capture"]["parallel"]
     if not isinstance(parallel, int) or isinstance(parallel, bool) \
@@ -105,8 +108,14 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
     if not Path(sentences_path).is_file():
         raise SoriError(f"sentence file not found: {sentences_path}")
     rows = []
-    for n, line in enumerate(
-            Path(sentences_path).read_text(encoding="utf-8").splitlines(), 1):
+    try:
+        # utf-8-sig: a BOM (Windows editor) glued itself to the
+        # first language code and capture rejected the whole file
+        sentence_lines = Path(sentences_path).read_text(
+            encoding="utf-8-sig").splitlines()
+    except UnicodeDecodeError as e:
+        raise SoriError(f"{sentences_path} is not UTF-8 text: {e}")
+    for n, line in enumerate(sentence_lines, 1):
         if line.strip() and not line.startswith("#"):
             parts = line.split("|", 2)
             if len(parts) != 3 or not parts[2].strip():
@@ -178,6 +187,9 @@ def capture(cfg, layout, sentences_path, model=None, start_index=1,
 def _format_cmd(template, **kw):
     """Expand a user command template; stray braces/quotes are a
     clean error, not a KeyError/shlex traceback."""
+    if not isinstance(template, str) or not template.strip():
+        raise SoriError(f"command template must be a non-empty "
+                        f"string, got {template!r}")
     try:
         return shlex.split(template.format(**kw))
     except (KeyError, IndexError, ValueError) as e:
@@ -199,7 +211,8 @@ def _run(cmd):
 
 def silence_segments(wav, min_s=3.0, max_s=8.0):
     import math
-    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
                for v in (min_s, max_s)) or not (0 < min_s <= max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
                         f"got min={min_s} max={max_s}")
@@ -243,7 +256,8 @@ def _require_extra(module, extra="import"):
     if importlib.util.find_spec(module) is None:
         raise SoriError(
             f"optional dependency {module} missing; install with "
-            f"`pip install 'sori[{extra}]'` (or pass a custom command)")
+            f"the sori[{extra}] extra (from a checkout: "
+            f"`pip install '.[{extra}]'`) or pass a custom command")
 
 
 def _download_url(source, work):
@@ -397,12 +411,31 @@ def subtitle_segments(cues, min_s=3.0, max_s=8.0, max_gap_s=1.5,
     the previous segment when it fits, else is dropped. Cues past
     `duration` (media length) are clipped/dropped."""
     import math
-    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
                for v in (min_s, max_s)) or not (0 < min_s <= max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
                         f"got min={min_s} max={max_s}")
+    if duration is not None and (not isinstance(duration, (int, float))
+            or isinstance(duration, bool)
+            or not math.isfinite(duration) or duration < 0):
+        raise SoriError(f"duration must be a finite number >= 0, "
+                        f"got {duration!r}")
+    if not isinstance(max_gap_s, (int, float)) \
+            or isinstance(max_gap_s, bool) \
+            or not math.isfinite(max_gap_s) or max_gap_s < 0:
+        raise SoriError(f"max_gap_s must be a finite number >= 0, "
+                        f"got {max_gap_s!r}")
     pieces = []
     for cue in cues:
+        if not isinstance(cue, dict) \
+                or not all(isinstance(cue.get(k), (int, float))
+                           and not isinstance(cue.get(k), bool)
+                           and math.isfinite(cue[k])
+                           for k in ("start", "end")) \
+                or not isinstance(cue.get("text"), str) \
+                or cue["end"] <= cue["start"]:
+            raise SoriError(f"malformed subtitle cue: {cue!r}")
         start, end = cue["start"], cue["end"]
         if duration is not None:
             if start >= duration:
@@ -516,6 +549,7 @@ def cluster_speakers(embeddings, n_speakers=0, threshold=0.80):
 
     import numpy as np
     if not isinstance(threshold, (int, float)) \
+            or isinstance(threshold, bool) \
             or not math.isfinite(threshold) \
             or not (-1.0 <= threshold <= 1.0):
         raise SoriError(f"diarize threshold must be in [-1, 1], "
@@ -580,6 +614,13 @@ def diarize_clips(paths, durations, n_speakers=0, threshold=0.80,
     if len(paths) != len(durations):
         raise SoriError(f"diarize: {len(paths)} clips but "
                         f"{len(durations)} durations")
+    if not paths:
+        raise SoriError("diarize: no clips to cluster")
+    if isinstance(n_speakers, int) and n_speakers > len(paths):
+        # asking for more speakers than clips made every clip its
+        # own speaker and kept exactly one clip
+        raise SoriError(f"speakers {n_speakers} exceeds clip count "
+                        f"{len(paths)}")
     labels = cluster_speakers([speaker_embedding(p) for p in paths],
                               n_speakers=n_speakers, threshold=threshold)
     groups = {}
@@ -620,7 +661,8 @@ def import_audio(cfg, layout, source, language, start_index=1001,
     for voice sources; only voices the user has the right to use.
 
     separate=True: Demucs vocal isolation. transcribe='whisper':
-    faster-whisper transcripts. Both need `pip install 'sori[import]'`;
+    faster-whisper transcripts. Both need the import extra (from a checkout:
+    `pip install '.[import]'`);
     custom *_cmd templates remain as an escape hatch.
     subtitles=<.srt/.vtt>: subtitle-assisted segmentation -- cues merge
     into segment_min_s..segment_max_s clips with the cue text as the
@@ -654,20 +696,28 @@ def import_audio(cfg, layout, source, language, start_index=1001,
             or speakers < 0:
         raise SoriError(f"speakers must be an integer >= 0, "
                         f"got {speakers!r}")
-    if keep_speaker != "largest":
-        try:
-            if int(keep_speaker) < 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise SoriError(f"keep_speaker must be 'largest' or a "
-                            f"speaker rank >= 0, got {keep_speaker!r}")
+    if keep_speaker != "largest" and not (
+            (isinstance(keep_speaker, int)
+             and not isinstance(keep_speaker, bool)
+             and keep_speaker >= 0)
+            or (isinstance(keep_speaker, str)
+                and keep_speaker.isdigit())):
+        # int(True)==1 and int(1.5)==1 used to silently keep rank 1
+        raise SoriError(f"keep_speaker must be 'largest' or a "
+                        f"speaker rank >= 0, got {keep_speaker!r}")
+    if transcribe == "whisper" and (not isinstance(whisper_model, str)
+                                    or not whisper_model.strip()):
+        raise SoriError(f"whisper_model must be a non-empty string, "
+                        f"got {whisper_model!r}")
     import math
     if not isinstance(diarize_threshold, (int, float)) \
+            or isinstance(diarize_threshold, bool) \
             or not math.isfinite(diarize_threshold) \
             or not (-1.0 <= diarize_threshold <= 1.0):
         raise SoriError(f"diarize_threshold must be in [-1, 1], "
                         f"got {diarize_threshold!r}")
-    if not all(isinstance(v, (int, float)) and math.isfinite(v)
+    if not all(isinstance(v, (int, float))
+               and not isinstance(v, bool) and math.isfinite(v)
                for v in (segment_min_s, segment_max_s)) \
             or not (0 < segment_min_s <= segment_max_s):
         raise SoriError(f"segment bounds must satisfy 0 < min <= max, "
@@ -678,10 +728,26 @@ def import_audio(cfg, layout, source, language, start_index=1001,
     if cues and (transcribe or transcribe_cmd):
         print("note: subtitles supply transcripts; transcription "
               "options ignored")
+    # Read the files we will append to BEFORE creating clips: a
+    # corrupt import list / transcripts.todo used to surface only
+    # after the clips were cut, leaving orphans no list referenced
+    # (and reruns skipped their indices forever).
+    try:
+        existing_rows = (read_train_list(layout.import_list)
+                         if layout.import_list.is_file() else [])
+    except ValueError as e:
+        raise SoriError(str(e))
+    try:
+        prior_todo = (layout.transcripts_todo.read_text(
+            encoding="utf-8-sig").splitlines()
+            if layout.transcripts_todo.is_file() else [])
+    except UnicodeDecodeError as e:
+        raise SoriError(f"{layout.transcripts_todo} is not UTF-8 "
+                        f"text: {e}")
     work = layout.import_work
     work.mkdir(parents=True, exist_ok=True)
     layout.raw_wav.mkdir(parents=True, exist_ok=True)
-    if re.match(r"https?://", source):
+    if re.match(r"https?://", source, re.IGNORECASE):
         media = _download_url(source, work)
     else:
         media = Path(source).expanduser()
@@ -724,68 +790,81 @@ def import_audio(cfg, layout, source, language, start_index=1001,
           + (" (subtitle-assisted)" if cues else ""))
     transcriber = (_WhisperTranscriber(whisper_model)
                    if transcribe == "whisper" and not cues else None)
-    entries = []  # {out, text, duration}
-    idx = start_index
-    for a, b, cue_text in segs:
-        while (layout.raw_wav / f"clip_{idx:03d}.wav").exists():
-            idx += 1  # never overwrite clips from an earlier import
-        out = layout.raw_wav / f"clip_{idx:03d}.wav"
-        idx += 1
-        _run([find_tool("ffmpeg"), "-y", "-v", "error", "-ss", str(a),
-              "-to", str(b), "-i", str(mono), "-ar", str(SR), "-ac", "1",
-              "-sample_fmt", "s16", str(out)])
-        if not is_valid_clip(out, min_dur=min(2.5, segment_min_s - 0.5)
-                             if segment_min_s > 1 else 0.5):
-            out.unlink(missing_ok=True)
-            continue
-        text = cue_text
-        if not text and transcriber is not None:
-            text = transcriber(out, language)
-        elif not text and transcribe_cmd:
-            try:
-                r = subprocess.run(
-                    _format_cmd(transcribe_cmd, input=out),
-                    capture_output=True, text=True)
-            except OSError as e:
-                raise SoriError(f"transcribe command failed to start: {e}")
-            if r.returncode != 0:
-                raise SoriError(
-                    f"transcribe command failed ({r.returncode}): "
-                    f"{r.stderr[-500:]}")
-            text = r.stdout.strip()
-        entries.append({"out": out, "text": text, "duration": b - a})
-    if not entries:
-        raise SoriError("import produced no valid clips (all segments "
-                        "silent/too short?); nothing was listed")
-    if diarize and len(entries) > 1:
-        kept, report, ranks = diarize_clips(
-            [e["out"] for e in entries],
-            [e["duration"] for e in entries],
-            n_speakers=speakers, threshold=diarize_threshold,
-            keep=keep_speaker)
-        for r in report:
-            print(f"speaker {r['speaker']}: {r['clips']} clips "
-                  f"{r['duration_s']}s"
-                  + (" (kept)" if r["kept"] else " (rejected)"))
-        if len(report) > 1:
-            rejected = work / "rejected"
-            rejected.mkdir(parents=True, exist_ok=True)
-            for i, e in enumerate(entries):
-                if i not in kept:
-                    dest = rejected / (f"speaker{ranks[i]}-"
-                                       f"{e['out'].name}")
-                    n = 1
-                    while dest.exists():
+    created = []  # clips cut by this run, for rollback
+    try:
+        entries = []  # {out, text, duration}
+        idx = start_index
+        for a, b, cue_text in segs:
+            while (layout.raw_wav / f"clip_{idx:03d}.wav").exists():
+                idx += 1  # never overwrite clips from an earlier import
+            out = layout.raw_wav / f"clip_{idx:03d}.wav"
+            created.append(out)
+            idx += 1
+            _run([find_tool("ffmpeg"), "-y", "-v", "error", "-ss", str(a),
+                  "-to", str(b), "-i", str(mono), "-ar", str(SR), "-ac", "1",
+                  "-sample_fmt", "s16", str(out)])
+            if not is_valid_clip(out, min_dur=min(2.5, segment_min_s - 0.5)
+                                 if segment_min_s > 1 else 0.5):
+                out.unlink(missing_ok=True)
+                continue
+            text = cue_text
+            if not text and transcriber is not None:
+                text = transcriber(out, language)
+            elif not text and transcribe_cmd:
+                try:
+                    r = subprocess.run(
+                        _format_cmd(transcribe_cmd, input=out),
+                        capture_output=True, text=True)
+                except OSError as e:
+                    raise SoriError(f"transcribe command failed to start: {e}")
+                if r.returncode != 0:
+                    raise SoriError(
+                        f"transcribe command failed ({r.returncode}): "
+                        f"{r.stderr[-500:]}")
+                text = r.stdout.strip()
+            # a transcript with newlines (multi-line transcribe-cmd /
+            # whisper output) would corrupt the pipe-delimited list:
+            # the second line parses as a bogus row and preprocess dies
+            text = re.sub(r"\s+", " ", text or "").strip()
+            entries.append({"out": out, "text": text, "duration": b - a})
+        if not entries:
+            raise SoriError("import produced no valid clips (all segments "
+                            "silent/too short?); nothing was listed")
+        if diarize and len(entries) > 1:
+            kept, report, ranks = diarize_clips(
+                [e["out"] for e in entries],
+                [e["duration"] for e in entries],
+                n_speakers=speakers, threshold=diarize_threshold,
+                keep=keep_speaker)
+            for r in report:
+                print(f"speaker {r['speaker']}: {r['clips']} clips "
+                      f"{r['duration_s']}s"
+                      + (" (kept)" if r["kept"] else " (rejected)"))
+            if len(report) > 1:
+                rejected = work / "rejected"
+                rejected.mkdir(parents=True, exist_ok=True)
+                for i, e in enumerate(entries):
+                    if i not in kept:
                         dest = rejected / (f"speaker{ranks[i]}-"
-                                           f"{e['out'].stem}-{n}.wav")
-                        n += 1
-                    e["out"].replace(dest)
-            entries = [e for i, e in enumerate(entries) if i in kept]
-            print(f"diarize: kept {len(entries)} clips from one "
-                  f"speaker; rejected clips in {rejected} "
-                  f"(screen kept clips by ear anyway)")
-    elif diarize:
-        print("diarize: single clip, nothing to cluster")
+                                           f"{e['out'].name}")
+                        n = 1
+                        while dest.exists():
+                            dest = rejected / (f"speaker{ranks[i]}-"
+                                               f"{e['out'].stem}-{n}.wav")
+                            n += 1
+                        e["out"].replace(dest)
+                entries = [e for i, e in enumerate(entries) if i in kept]
+                print(f"diarize: kept {len(entries)} clips from one "
+                      f"speaker; rejected clips in {rejected} "
+                      f"(screen kept clips by ear anyway)")
+        elif diarize:
+            print("diarize: single clip, nothing to cluster")
+    except Exception:
+        # roll back this run's clips: orphans no list references
+        # would block their indices on every rerun
+        for clip in created:
+            clip.unlink(missing_ok=True)
+        raise
     rows, todo = [], []
     for e in entries:
         if e["text"]:
@@ -794,19 +873,12 @@ def import_audio(cfg, layout, source, language, start_index=1001,
         else:
             todo.append(f"{e['out']}|{cfg['name']}|{language}|")
     if rows:
-        try:
-            existing = (read_train_list(layout.import_list)
-                        if layout.import_list.is_file() else [])
-        except ValueError as e:
-            raise SoriError(str(e))
-        seen = {r[0] for r in existing}
-        write_train_list(layout.import_list,
-                         existing + [r for r in rows if r[0] not in seen])
+        seen = {r[0] for r in existing_rows}
+        write_train_list(
+            layout.import_list,
+            existing_rows + [r for r in rows if r[0] not in seen])
     if todo:
-        prior = (layout.transcripts_todo.read_text(encoding="utf-8")
-                 .splitlines() if layout.transcripts_todo.is_file()
-                 else [])
-        merged = prior + [t for t in todo if t not in prior]
+        merged = prior_todo + [t for t in todo if t not in prior_todo]
         layout.transcripts_todo.write_text("\n".join(merged) + "\n",
                                            encoding="utf-8")
         print(f"{len(todo)} clips need transcripts: "

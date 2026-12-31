@@ -11,6 +11,8 @@ their inputs changed.
 """
 import hashlib
 import json
+import os
+import threading
 import time
 from pathlib import Path
 
@@ -61,20 +63,23 @@ class State:
     def __init__(self, layout):
         self.layout = layout
         self.path = layout.state
-        self.data = {"character": layout.root.name, "stages": {}}
-        if self.path.is_file():
-            try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                loaded = None  # corrupt state: start fresh, re-verify
-            if isinstance(loaded, dict) \
-                    and isinstance(loaded.get("stages"), dict):
-                # keep only known stages with mapping values; a hand-
-                # edited or corrupt state.json must not crash commands
-                stages = {k: v for k, v in loaded["stages"].items()
-                          if k in STAGES and isinstance(v, dict)}
-                self.data = {"character": layout.root.name,
-                             "stages": stages}
+        self.data = {"character": layout.root.name,
+                     "stages": self._disk_stages()}
+
+    def _disk_stages(self):
+        if not self.path.is_file():
+            return {}
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return {}  # corrupt state: start fresh, re-verify
+        if isinstance(loaded, dict) \
+                and isinstance(loaded.get("stages"), dict):
+            # keep only known stages with mapping values; a hand-
+            # edited or corrupt state.json must not crash commands
+            return {k: v for k, v in loaded["stages"].items()
+                    if k in STAGES and isinstance(v, dict)}
+        return {}
 
     @property
     def current(self):
@@ -97,6 +102,11 @@ class State:
         return bool(needed and not self.has(needed))
 
     def record(self, stage, inputs=(), outputs=(), forced=False, note=""):
+        # merge stages recorded by another process since we loaded:
+        # two concurrent CLI runs used to lose each other's stage
+        # (last writer won the whole file)
+        for k, v in self._disk_stages().items():
+            self.data["stages"].setdefault(k, v)
         idx = STAGES.index(stage)
         dropped = [s for s in STAGES[idx + 1:] if s in self.data["stages"]]
         for s in dropped:
@@ -114,7 +124,10 @@ class State:
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
+        # unique tmp per process+thread: a shared state.json.tmp
+        # let concurrent saves truncate/replace each other's file
+        tmp = self.path.with_name(
+            f".state.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
                        encoding="utf-8")
         tmp.replace(self.path)

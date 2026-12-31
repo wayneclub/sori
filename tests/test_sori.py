@@ -1062,6 +1062,725 @@ def test_audit_034_dataset_and_runner():
             pass
 
 
+
+
+def _free_port():
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.close()
+    return port
+
+
+def test_audit_035_workspace_and_packaging():
+    import os
+    from sori import __version__
+    from sori.config import SENTENCES_EXAMPLE, workspace_root
+    # version duplicated in pyproject must not drift
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{__version__}"' in pyproject
+    assert "[tool.setuptools.package-data]" in pyproject
+    # sentences seed shipped in code == template file (wheel installs
+    # have no characters/_template to copy from)
+    template = (ROOT / "characters" / "_template"
+                / "sentences.example.txt").read_text(encoding="utf-8")
+    assert SENTENCES_EXAMPLE == template
+    # workspace resolution: SORI_HOME wins; a plain directory (wheel
+    # install) is its own workspace, never site-packages
+    with tempfile.TemporaryDirectory() as td:
+        old_env = os.environ.get("SORI_HOME")
+        old_cwd = os.getcwd()
+        try:
+            os.environ["SORI_HOME"] = td
+            assert workspace_root() == Path(td).resolve()
+            del os.environ["SORI_HOME"]
+            work = Path(td) / "work"
+            work.mkdir()
+            # simulate a wheel install: package parent is not a
+            # checkout, so the cwd is the workspace
+            fake_pkg = Path(td) / "site-packages"
+            fake_pkg.mkdir()
+            assert workspace_root(cwd=work, pkg_parent=fake_pkg) \
+                == work.resolve()
+            # ancestor with a registry is found from a subdir
+            (work / "characters").mkdir()
+            (work / "characters" / "registry.json").write_text(
+                "{}", encoding="utf-8")
+            sub = work / "characters" / "demo"
+            sub.mkdir()
+            assert workspace_root(cwd=sub, pkg_parent=fake_pkg) \
+                == work.resolve()
+        finally:
+            os.chdir(old_cwd)
+            if old_env is None:
+                os.environ.pop("SORI_HOME", None)
+            else:
+                os.environ["SORI_HOME"] = old_env
+
+
+def test_audit_035_config_fuzz():
+    import copy
+    from sori.config import dump_yaml
+    # inconsistent indentation must not silently drop keys
+    for bad in ("a:\n    b: 1\n  c: 2\n", "a:\n  b: 1\n c: 2\n",
+                ": value\n", 'name: "demo\n', "languages: [ko, zh\n",
+                "a: |\n  hello\n"):
+        try:
+            parse_yaml(bad)
+            raise AssertionError(f"bad yaml accepted: {bad!r}")
+        except ConfigError:
+            pass
+    # apostrophe in a word does not swallow the comment
+    assert parse_yaml("name: don't # comment\n") == {"name": "don't"}
+    assert parse_yaml('name: "a # b" # comment\n') == {"name": "a # b"}
+    # control characters round-trip through dump->parse
+    for s in ("a\rb", "a\x01b", "tab\there"):
+        assert parse_yaml("\n".join(dump_yaml({"k": s}))) == {"k": s}
+    # validate() is total: bad section types are problems, not crashes
+    base = copy.deepcopy(DEFAULTS)
+    base["name"] = "demo"
+    for ref in base["references"].values():
+        ref["text"] = "spoken"
+    assert validate(base) == []
+    for mutate in (
+            lambda c: c["paths"].update(fish_helper=123),
+            lambda c: c["audition"].update(heldout="nope"),
+            lambda c: c["audition"].update(combos="nope"),
+            lambda c: c.update(audition="nope"),
+            lambda c: c.update(hosts="nope"),
+            lambda c: c.update(generation="nope"),
+            lambda c: c.update(references=["ko"])):
+        cfg = copy.deepcopy(base)
+        mutate(cfg)
+        assert validate(cfg), mutate
+    assert validate("nope") and validate(None)
+    # legacy config non-mapping sections error cleanly
+    with tempfile.TemporaryDirectory() as td:
+        base_dir = Path(td) / "demo"
+        base_dir.mkdir()
+        (base_dir / "config.yaml").write_text(
+            "name: demo\ngenerate: [1, 2]\n", encoding="utf-8")
+        try:
+            load_character("demo", root=base_dir)
+            raise AssertionError("legacy list section accepted")
+        except ConfigError:
+            pass
+
+
+def test_audit_035_capture_import_fuzz():
+    import os
+    from sori import dataset
+    from sori.audio import read_train_list
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        helper = Path(td) / "h.py"
+        helper.write_text("pass\n", encoding="utf-8")
+        os.environ["FISH_REFERENCE_ID"] = "test-only"
+        os.environ["FISH_HELPER"] = str(helper)
+        try:
+            bom = Path(td) / "bom.txt"
+            bom.write_bytes(
+                b"\xef\xbb\xbfko|calm|hello world test sentence\n")
+            # BOM no longer poisons the first language code; the
+            # failure below is the no-op helper producing no clips
+            try:
+                dataset.capture(cfg, layout, bom)
+                raise AssertionError("no-op helper capture succeeded")
+            except SoriError as e:
+                assert "language" not in str(e), e
+            bad = Path(td) / "bad.txt"
+            bad.write_bytes(b"ko|calm|\xff\xfe\n")
+            for kwargs in ({"sentences_path": bad},
+                           {"sentences_path": bom, "model": 123}):
+                try:
+                    dataset.capture(cfg, layout, **kwargs)
+                    raise AssertionError(f"bad capture {kwargs}")
+                except SoriError:
+                    pass
+        finally:
+            os.environ.pop("FISH_REFERENCE_ID", None)
+            os.environ.pop("FISH_HELPER", None)
+        # import option types: bool/float must not coerce to ranks
+        for kwargs in ({"keep_speaker": True},
+                       {"keep_speaker": 1.5},
+                       {"diarize_threshold": True},
+                       {"segment_min_s": True},
+                       {"transcribe": "whisper", "whisper_model": ""}):
+            try:
+                dataset.import_audio(cfg, layout, "x.wav", "ko",
+                                     **kwargs)
+                raise AssertionError(f"bad import {kwargs}")
+            except SoriError:
+                pass
+        # uppercase URL scheme is a URL, not a missing local file
+        orig_download = dataset._download_url
+        dataset._download_url = lambda src, work: (_ for _ in ()).throw(
+            SoriError("download sentinel"))
+        try:
+            dataset.import_audio(cfg, layout,
+                                 "HTTPS://example.com/a.mp3", "ko")
+            raise AssertionError("url import succeeded")
+        except SoriError as e:
+            assert "sentinel" in str(e)
+        finally:
+            dataset._download_url = orig_download
+        # multi-line transcript cannot corrupt the train list
+        sr = 32000
+        tone = (np.sin(2 * np.pi * 200 * np.arange(sr * 4) / sr)
+                * 12000).astype(np.int16)
+        src = Path(td) / "src.wav"
+        wavfile.write(str(src), sr,
+                      np.concatenate([tone, np.zeros(sr, np.int16),
+                                      tone]))
+        dataset.import_audio(
+            cfg, layout, str(src), "ko",
+            transcribe_cmd=(f'"{sys.executable}" -c '
+                            '"print(\'line one\'); '
+                            'print(\'line two\')"'))
+        rows = read_train_list(layout.import_list)
+        assert rows and rows[0][3] == "line one line two"
+        # corrupt transcripts.todo fails before cutting clips
+        before = sorted(p.name for p in layout.raw_wav.glob("*.wav"))
+        layout.transcripts_todo.write_bytes(b"\xff\xfe bad\n")
+        try:
+            dataset.import_audio(cfg, layout, str(src), "ko",
+                                 start_index=3001)
+            raise AssertionError("corrupt todo accepted")
+        except SoriError:
+            pass
+        assert sorted(p.name for p in layout.raw_wav.glob("*.wav")) \
+            == before  # no orphan clips
+        layout.transcripts_todo.unlink()
+        # failing transcribe command rolls back this run's clips
+        try:
+            dataset.import_audio(
+                cfg, layout, str(src), "ko", start_index=4001,
+                transcribe_cmd=(f'"{sys.executable}" -c '
+                                '"import sys; sys.exit(3)"'))
+            raise AssertionError("failing transcribe accepted")
+        except SoriError:
+            pass
+        assert not list(layout.raw_wav.glob("clip_4*.wav"))
+        # diarize/subtitle guards
+        for fn in (lambda: dataset.diarize_clips([], []),
+                   lambda: dataset.subtitle_segments([{"start": 0}]),
+                   lambda: dataset.subtitle_segments(
+                       [{"start": 0, "end": 5, "text": "hi"}],
+                       duration=float("nan"))):
+            try:
+                fn()
+                raise AssertionError("bad diarize/subtitle accepted")
+            except SoriError:
+                pass
+        clips = sorted(layout.raw_wav.glob("*.wav"))
+        try:
+            dataset.diarize_clips(clips, [4.0] * len(clips),
+                                  n_speakers=len(clips) + 1)
+            raise AssertionError("speakers>clips accepted")
+        except SoriError:
+            pass
+
+
+def test_audit_035_resident_concurrency():
+    import socket
+    import threading
+    import time
+    from sori.errors import SoriError
+    from sori.resident import (ResidentEngine, _handle, ensure_server,
+                               request, serve, stop_server)
+    # numeric validation: nan/inf timeouts are clean errors
+    for fn in (lambda: request({"ping": True}, port=18765,
+                               timeout=float("nan")),
+               lambda: request({"ping": True}, port=18765,
+                               timeout=float("inf")),
+               lambda: ensure_server(port=18765,
+                                     wait_s=float("nan"))):
+        try:
+            fn()
+            raise AssertionError("nan/inf accepted")
+        except SoriError:
+            pass
+    # request field validation before touching character/engine
+    for req in ({"character": "demo", "text": "x", "output": "y",
+                 "force": "false"},
+                {"character": "demo", "text": "x", "output": "y",
+                 "language": ""},
+                {"character": "demo", "text": "   ", "output": "y"}):
+        try:
+            _handle(None, req)
+            raise AssertionError(f"bad resident req {req}")
+        except SoriError:
+            pass
+    # ping answers while a generation runs; a partial-line client
+    # cannot wedge the server; shutdown waits for in-flight work
+    port = _free_port()
+    started = threading.Event()
+
+    def slow(req):
+        started.set()
+        time.sleep(1.5)
+        return {"ok": True, "echo": req["text"]}
+
+    t = threading.Thread(target=serve,
+                         kwargs={"port": port, "idle_timeout_s": 0,
+                                 "handler": slow}, daemon=True)
+    t.start()
+    for _ in range(50):
+        try:
+            if request({"ping": True}, port=port, timeout=1).get("pong"):
+                break
+        except OSError:
+            time.sleep(0.1)
+    result = {}
+    client = threading.Thread(
+        target=lambda: result.update(
+            request({"text": "hi"}, port=port, timeout=10)))
+    client.start()
+    assert started.wait(3)
+    t0 = time.time()
+    assert request({"ping": True}, port=port, timeout=2)["pong"]
+    assert time.time() - t0 < 1.0  # not queued behind generation
+    partial = socket.create_connection(("127.0.0.1", port))
+    partial.sendall(b'{"ping": tru')  # no newline, held open
+    assert request({"ping": True}, port=port, timeout=2)["pong"]
+    partial.close()
+    assert stop_server(port=port) is True
+    client.join(timeout=10)
+    assert result.get("echo") == "hi"  # generation finished first
+    t.join(timeout=5)
+    assert not t.is_alive()
+    # non-serializable handler reply does not kill the server
+    port = _free_port()
+    t = threading.Thread(
+        target=serve,
+        kwargs={"port": port, "idle_timeout_s": 0,
+                "handler": lambda req: {"ok": True, "x": object()}},
+        daemon=True)
+    t.start()
+    for _ in range(50):
+        try:
+            if request({"ping": True}, port=port, timeout=1).get("pong"):
+                break
+        except OSError:
+            time.sleep(0.1)
+    resp = request({"text": "x"}, port=port, timeout=2)
+    assert resp["ok"] is False
+    assert request({"ping": True}, port=port, timeout=2)["pong"]
+    assert stop_server(port=port) is True
+    t.join(timeout=5)
+    # engine: failed load/render leaves the old model usable;
+    # bad text/device rejected before any load
+    with tempfile.TemporaryDirectory() as td:
+        cfg, layout = _demo_cfg_layout(td)
+        loads = {"n": 0}
+
+        def loader(c, l, d):
+            loads["n"] += 1
+            if loads["n"] == 2:
+                raise RuntimeError("load boom")
+            return object()
+
+        renders = {"n": 0}
+
+        def renderer(c, l, tts, text, lang):
+            renders["n"] += 1
+            if renders["n"] == 2:
+                raise RuntimeError("render boom")
+            return 32000, np.zeros(3200, np.int16)
+
+        engine = ResidentEngine(loader=loader, renderer=renderer)
+        for kwargs in ({"text": "  "}, {"text": "hi", "device": "gpu"}):
+            try:
+                engine.generate(cfg, layout, language="ko", **kwargs)
+                raise AssertionError(f"bad engine gen {kwargs}")
+            except SoriError:
+                pass
+        assert loads["n"] == 0
+        engine.generate(cfg, layout, "hi", "ko")
+        try:
+            engine.generate(cfg, layout, "hi", "ko")  # render boom
+            raise AssertionError("render boom swallowed")
+        except RuntimeError:
+            pass
+        _, _, stats = engine.generate(cfg, layout, "hi", "ko")
+        assert stats["resident"] is True and loads["n"] == 1
+        import copy
+        cfg2 = copy.deepcopy(cfg)
+        cfg2["generation"]["s1_weights"] = "weights/other.ckpt"
+        try:
+            engine.generate(cfg2, layout, "hi", "ko")  # load boom
+            raise AssertionError("load boom swallowed")
+        except RuntimeError:
+            pass
+        _, _, stats = engine.generate(cfg, layout, "hi", "ko")
+        assert stats["resident"] is True  # old model still serving
+
+
+def test_audit_035_state_registry_metrics():
+    from sori import cli
+    from sori.cli import _metrics_summary
+    from sori.errors import SoriError
+    with tempfile.TemporaryDirectory() as td:
+        layout = Layout(Path(td) / "demo").ensure()
+        # interleaved records from two instances keep both stages
+        s1, s2 = State(layout), State(layout)
+        s1.record("dataset")
+        s2.record("preprocessed")
+        assert set(State(layout).data["stages"]) == {
+            "dataset", "preprocessed"}
+        # corrupt registry is an error, never a silent reset that
+        # the next save would make permanent
+        reg = Path(td) / "registry.json"
+        reg.write_text("{not json", encoding="utf-8")
+        orig = cli.REGISTRY
+        cli.REGISTRY = reg
+        try:
+            cli._registry()
+            raise AssertionError("corrupt registry accepted")
+        except SoriError:
+            pass
+        finally:
+            cli.REGISTRY = orig
+        # status metrics summary tolerates hand-edited report values
+        layout.reports.mkdir(parents=True, exist_ok=True)
+        (layout.reports / "A-metrics.json").write_text(json.dumps(
+            {"ko": {"cosine_vs_original": "0.9"}}), encoding="utf-8")
+        (layout.reports / "sweep.json").write_text(json.dumps(
+            {"rows": [{"cosine": True, "config": "x"},
+                      {"cosine": float("nan"), "config": "y"}]}),
+            encoding="utf-8")
+        assert _metrics_summary(layout) is None
+
+
+
+def test_perf_cuda_cudnn_disabled():
+    # Regression: Accel import force-enables cuDNN, and every new
+    # sentence length then paid 40-62 s autotune on CUDA. load_tts
+    # (cuda) must pre-import Accel and disable cuDNN, _gen must
+    # re-disable before each run, cpu must not touch the flag.
+    import types
+    from sori.tts import _cuda_accel_warmup, _gen, load_tts
+
+    cudnn = types.SimpleNamespace(enabled=True, benchmark=True)
+    fake_torch = types.ModuleType("torch")
+    fake_torch.backends = types.SimpleNamespace(cudnn=cudnn)
+
+    class FakeTTS:
+        def __init__(self, cfg=None):
+            self.prompt_cache = {"ref_audio_path": None}
+            self.sv_model = None
+            self.seen = []
+
+        def run(self, req):
+            self.seen.append(cudnn.enabled)
+            cudnn.enabled = True  # Accel lazy import re-enables it
+            self.prompt_cache = {"ref_audio_path": req["ref_audio_path"]}
+            yield 32000, np.zeros(320, dtype=np.int16)
+
+    class FakeConfig:
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+    names = ["torch", "GPT_SoVITS", "GPT_SoVITS.Accel",
+             "GPT_SoVITS.Accel.PyTorch", "GPT_SoVITS.TTS_infer_pack",
+             "GPT_SoVITS.TTS_infer_pack.TTS"]
+    saved = {n: sys.modules.get(n) for n in names}
+    try:
+        sys.modules["torch"] = fake_torch
+        for n in names[1:]:
+            sys.modules[n] = types.ModuleType(n)
+        tts_mod = sys.modules["GPT_SoVITS.TTS_infer_pack.TTS"]
+        tts_mod.TTS, tts_mod.TTS_Config = FakeTTS, FakeConfig
+
+        # warmup: Accel importable -> cuDNN off afterwards
+        cudnn.enabled = True
+        _cuda_accel_warmup()
+        assert cudnn.enabled is False
+        # warmup: Accel import fails -> still off, never raises
+        sys.modules["GPT_SoVITS.Accel.PyTorch"] = None
+        cudnn.enabled = True
+        _cuda_accel_warmup()
+        assert cudnn.enabled is False
+        sys.modules["GPT_SoVITS.Accel.PyTorch"] = types.ModuleType(
+            "GPT_SoVITS.Accel.PyTorch")
+
+        with tempfile.TemporaryDirectory() as td:
+            cudnn.enabled = True
+            tts = load_tts(td, "s1.ckpt", "s2.pth", device="cuda")
+            assert cudnn.enabled is False
+            assert tts._sori_device == "cuda"
+            # every generation starts with cuDNN off, even though
+            # run() flips it back on (lazy Accel import)
+            _gen(tts, "hello", "zh", "ref.wav", "ref", "zh")
+            _gen(tts, "a different length sentence", "zh",
+                 "ref.wav", "ref", "zh")
+            assert tts.seen == [False, False]
+
+            cudnn.enabled = True
+            cpu_tts = load_tts(td, "s1.ckpt", "s2.pth", device="cpu")
+            assert cudnn.enabled is True  # cpu path leaves it alone
+            _gen(cpu_tts, "hello", "zh", "ref.wav", "ref", "zh")
+            assert cpu_tts.seen == [True]
+    finally:
+        for n, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = mod
+
+
+def test_perf_prompt_cache_multi_entry():
+    # Regression: upstream prompt_cache holds one reference, so
+    # ko<->zh switches recomputed HuBERT/spec/prompt-BERT (~2.5 s)
+    # every time. Multi-entry cache: switch back is a restore.
+    from sori.tts import _gen, generate
+
+    class FakeTTS:
+        # mirrors upstream: recompute when ref path or prompt text
+        # differs from the single live prompt_cache entry
+        def __init__(self):
+            self.prompt_cache = {"ref_audio_path": None,
+                                 "prompt_text": None, "phones": None}
+            self.sv_model = None
+            self.recomputes = 0
+            self.fail = False
+
+        def run(self, req):
+            if self.fail:
+                self.prompt_cache = {"ref_audio_path": "half-mutated"}
+                raise RuntimeError("boom")
+            if self.prompt_cache.get("ref_audio_path") \
+                    != req["ref_audio_path"] \
+                    or self.prompt_cache.get("prompt_text") \
+                    != req["prompt_text"]:
+                self.recomputes += 1
+                self.prompt_cache = {
+                    "ref_audio_path": req["ref_audio_path"],
+                    "prompt_text": req["prompt_text"],
+                    "phones": [req["ref_audio_path"],
+                               req["prompt_text"]]}
+            yield 32000, np.zeros(320, dtype=np.int16)
+
+    with tempfile.TemporaryDirectory() as td:
+        ko = Path(td) / "ko.wav"
+        zh = Path(td) / "zh.wav"
+        ko.write_bytes(b"ko-ref")
+        zh.write_bytes(b"zh-ref-longer")
+        tts = FakeTTS()
+        for ref, text, lang in [(ko, "ko text", "ko"),
+                                (zh, "zh text", "zh"),
+                                (ko, "ko text", "ko"),
+                                (zh, "zh text", "zh"),
+                                (ko, "ko text", "ko")]:
+            _gen(tts, "hello", lang, str(ref), text, lang)
+        assert tts.recomputes == 2  # one per reference, not per switch
+
+        # deepcopy isolation: mutating the live entry must not
+        # pollute the stored one
+        tts.prompt_cache["phones"].append("mutated")
+        _gen(tts, "hello", "zh", str(zh), "zh text", "zh")
+        _gen(tts, "hello", "ko", str(ko), "ko text", "ko")
+        assert tts.prompt_cache["phones"] == [str(ko), "ko text"]
+        assert tts.recomputes == 2
+
+        # same ref, different prompt text: recompute once, then the
+        # original text is still cached
+        _gen(tts, "hello", "ko", str(ko), "other text", "ko")
+        assert tts.recomputes == 3
+        _gen(tts, "hello", "ko", str(ko), "ko text", "ko")
+        assert tts.recomputes == 3
+
+        # reference replaced in place: file signature invalidates,
+        # upstream path/text check alone would serve the stale entry
+        ko.write_bytes(b"ko-ref-replaced-with-different-size")
+        _gen(tts, "hello", "ko", str(ko), "ko text", "ko")
+        assert tts.recomputes == 4
+
+        # clause assembly reuses the entry across clauses
+        sr, y = generate(tts, "One. Two.", "ko", str(ko), "ko text",
+                         "ko", mode="clause")
+        assert sr == 32000 and tts.recomputes == 4
+
+        # failed run restores the clean cached entry, not the
+        # half-mutated live one
+        tts.fail = True
+        try:
+            _gen(tts, "hello", "ko", str(ko), "ko text", "ko")
+            raise AssertionError("failing gen did not raise")
+        except RuntimeError:
+            pass
+        tts.fail = False
+        assert tts.prompt_cache["ref_audio_path"] == str(ko)
+        _gen(tts, "hello", "ko", str(ko), "ko text", "ko")
+        assert tts.recomputes == 4
+
+
+def test_perf_sv_emb_cache():
+    # Regression: sv_emb was recomputed on every run() call
+    # (0.94-2.94 s per clause batch). Content-keyed cache: same
+    # reference audio computes once, different audio never collides
+    # (same shape + same sum included).
+    from sori.tts import _gen, _sv_key
+
+    assert _sv_key(object()) is None
+    assert _sv_key(np.array([1.0, 3.0])) \
+        == _sv_key(np.array([1.0, 3.0]))
+    assert _sv_key(np.array([1.0, 3.0])) \
+        != _sv_key(np.array([2.0, 2.0]))  # same shape, same sum
+
+    class FakeSV:
+        def __init__(self):
+            self.calls = 0
+
+        def compute_embedding3(self, audio):
+            self.calls += 1
+            return np.array([float(np.asarray(audio).sum()), 1.0])
+
+    class FakeTTS:
+        def __init__(self):
+            self.prompt_cache = {"ref_audio_path": None}
+            self.sv_model = FakeSV()
+            self.embs = []
+
+        def run(self, req):
+            audio = np.array([1.0, 2.0]) if req["text"] == "a" \
+                else np.array([5.0, 2.0])
+            emb = self.sv_model.compute_embedding3(audio)
+            self.embs.append(emb.copy())
+            emb[0] = 999.0  # caller mutation must not pollute cache
+            self.prompt_cache = {"ref_audio_path": req["ref_audio_path"]}
+            yield 32000, np.zeros(320, dtype=np.int16)
+
+    tts = FakeTTS()
+    _gen(tts, "a", "ko", "ref.wav", "ref", "ko")
+    wrapper = tts.sv_model.compute_embedding3
+    assert getattr(wrapper, "_sori_cached", False)
+    _gen(tts, "a", "ko", "ref.wav", "ref", "ko")
+    assert tts.sv_model.calls == 1  # second clause batch: cache hit
+    assert tts.embs[1][0] == 3.0  # pristine, not the mutated 999
+    _gen(tts, "b", "ko", "ref.wav", "ref", "ko")
+    assert tts.sv_model.calls == 2  # different reference audio
+    _gen(tts, "a", "ko", "ref.wav", "ref", "ko")
+    assert tts.sv_model.calls == 2
+    # wrapper installed once, never stacked across generations
+    assert tts.sv_model.compute_embedding3 is wrapper
+
+
+def test_metrics_speaker_cosine_standalone():
+    # Regression: speaker_cosine always returned None standalone
+    # (cwd-derived eres2net path, checkpoint path passed as the
+    # model's `block` arg, waveform fed as fbank features). Mock
+    # torch/ERes2NetV2/kaldi; assert construction + fbank contract
+    # and a real cosine from any cwd.
+    import contextlib
+    import types
+
+    import sori.metrics as metrics
+
+    assert metrics.speaker_cosine("a.wav", "b.wav") is None
+    assert metrics.speaker_cosine("a.wav", "b.wav",
+                                  sv_ckpt="/no/such.ckpt") is None
+
+    seen = {"models": 0, "kwargs": None, "state": None, "fbank": []}
+
+    class FakeTensor:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def unsqueeze(self, dim):
+            return self
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.load = lambda path, map_location=None, **kw: {"w": 1}
+    fake_torch.no_grad = contextlib.nullcontext
+    fake_torch.from_numpy = FakeTensor
+    fake_torch.stack = lambda xs: xs
+
+    class FakeModel:
+        def __init__(self, **kw):
+            seen["models"] += 1
+            seen["kwargs"] = kw
+
+        def load_state_dict(self, state):
+            seen["state"] = state
+
+        def eval(self):
+            return self
+
+        def forward3(self, feat):
+            return np.array([feat[0][0], feat[0][1], 1.0])
+
+    eres_mod = types.ModuleType("ERes2NetV2")
+    eres_mod.ERes2NetV2 = FakeModel
+    kaldi_mod = types.ModuleType("kaldi")
+
+    def fbank(tensor, num_mel_bins=None, sample_frequency=None,
+              dither=None):
+        seen["fbank"].append((num_mel_bins, sample_frequency, dither))
+        return np.array([float(np.abs(tensor.arr).mean()),
+                         float(tensor.arr.std())])
+
+    kaldi_mod.fbank = fbank
+
+    names = ["torch", "ERes2NetV2", "kaldi"]
+    saved = {n: sys.modules.get(n) for n in names}
+    old_embedder, old_key = metrics._EMBEDDER, metrics._EMBEDDER_KEY
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "GPT-SoVITS"
+            sv_dir = root / "GPT_SoVITS" / "pretrained_models" / "sv"
+            eres_dir = root / "GPT_SoVITS" / "eres2net"
+            sv_dir.mkdir(parents=True)
+            eres_dir.mkdir(parents=True)
+            (eres_dir / "ERes2NetV2.py").write_text("# fake\n")
+            (eres_dir / "kaldi.py").write_text("# fake\n")
+            ckpt = sv_dir / "pretrained_eres2netv2w24s4ep4.ckpt"
+            ckpt.write_bytes(b"fake-ckpt")
+            assert metrics._eres2net_dir(ckpt) == eres_dir.resolve()
+            orphan = Path(td) / "elsewhere" / "model.ckpt"
+            orphan.parent.mkdir()
+            orphan.write_bytes(b"x")
+            assert metrics._eres2net_dir(orphan) is None
+
+            sr = 32000
+            tone = (np.sin(2 * np.pi * 200 * np.arange(sr) / sr)
+                    * 16000).astype(np.int16)
+            quiet = np.zeros(sr, dtype=np.int16)
+            a, b = Path(td) / "a.wav", Path(td) / "b.wav"
+            wavfile.write(str(a), sr, tone)
+            wavfile.write(str(b), sr, quiet)
+
+            sys.modules.update({"torch": fake_torch,
+                                "ERes2NetV2": eres_mod,
+                                "kaldi": kaldi_mod})
+            metrics._EMBEDDER, metrics._EMBEDDER_KEY = None, None
+            same = metrics.speaker_cosine(str(a), str(a),
+                                          sv_ckpt=str(ckpt))
+            assert same is not None and abs(same - 1.0) < 1e-9
+            diff = metrics.speaker_cosine(str(a), str(b),
+                                          sv_ckpt=str(ckpt))
+            assert diff is not None and diff < 0.99
+            # model built once for the checkpoint, with upstream
+            # construction args and fbank contract
+            assert seen["models"] == 1
+            assert seen["kwargs"] == {"baseWidth": 24, "scale": 4,
+                                      "expansion": 4}
+            assert seen["state"] == {"w": 1}
+            assert seen["fbank"] and all(
+                f == (80, 16000, 0) for f in seen["fbank"])
+            if str(eres_dir.resolve()) in sys.path:
+                sys.path.remove(str(eres_dir.resolve()))
+    finally:
+        metrics._EMBEDDER, metrics._EMBEDDER_KEY = old_embedder, old_key
+        for n, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(n, None)
+            else:
+                sys.modules[n] = mod
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

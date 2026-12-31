@@ -19,8 +19,13 @@ out-of-order runs and tell you the next step (`sori status`).
 ## Quickstart
 
 ```bash
-pip install -e .            # provides `sori` (or: python -m sori)
+pip install .               # provides `sori` (or: python -m sori)
+                            # editable checkout install also works:
+                            # pip install -e .
 sori doctor                 # environment check
+# Run sori from your workspace directory: characters/ is created
+# under the current directory (set SORI_HOME to pin it elsewhere).
+# From a source checkout, characters/ lives in the checkout.
 
 sori init-character mycharacter
 # edit characters/mycharacter/character.yaml
@@ -32,7 +37,8 @@ export FISH_REFERENCE_ID=...   # runtime only, never committed
 sori capture    --character mycharacter        # Fish TTS dataset
 # and/or import recordings you supply (real speech = naturalness):
 sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko
-                # extras: pip install 'sori[import]' for yt-dlp URLs,
+                # extras: pip install '.[import]' (from a checkout)
+                # for yt-dlp URLs,
                 # --separate (Demucs) and --transcribe whisper
 sori import     --character mycharacter --input ~/rec/session1.mp4 --language ko \
                 --subtitles ~/rec/session1.srt --diarize
@@ -66,7 +72,12 @@ sori status
   (or `sori serve`) keeps the model loaded between requests and exits
   after an idle timeout, saving the reload on every line after the
   first; switching character (or replacing a weights file in place)
-  reloads only when the weights actually differ.
+  reloads only when the weights actually differ. Reference prompts
+  and speaker embeddings are cached across language switches
+  (bit-identical, ~2.5 s + 0.94-2.94 s saved per switch/clause
+  batch on CPU). On CUDA, varied sentences run ~1-2.2 s on an
+  RTX 4060 Ti (cuDNN autotune disabled; it otherwise taxes every
+  new sentence length 40-62 s).
 - **Characters are separate**: one folder per character (config, data,
   references, weights, reports, state), registered in
   `characters/registry.json`; `approve` sets the active character.

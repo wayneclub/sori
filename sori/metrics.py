@@ -49,40 +49,112 @@ def score_clip(path, text, original=None):
 
 
 _EMBEDDER = None
-_EMBEDDER_CKPT = None
+_EMBEDDER_KEY = None
+
+
+def _eres2net_dir(sv_ckpt):
+    """Locate GPT_SoVITS/eres2net from the checkpoint location.
+
+    Canonical layout: <checkout>/GPT_SoVITS/pretrained_models/sv/
+    <ckpt>.ckpt, with eres2net/ beside pretrained_models/. The old
+    code inserted parents[3] (the checkout root) and imported
+    GPT_SoVITS.sv, whose own sys.path entry is built from the
+    *cwd* -- so standalone use from any other directory always
+    failed and speaker_cosine silently returned None."""
+    ckpt = Path(sv_ckpt).expanduser().resolve()
+    for parent in ckpt.parents:
+        for cand in (parent / "eres2net",
+                     parent / "GPT_SoVITS" / "eres2net"):
+            if (cand / "ERes2NetV2.py").is_file() \
+                    and (cand / "kaldi.py").is_file():
+                return cand
+    return None
+
+
+def _load_embedder(sv_ckpt):
+    """Build the ERes2NetV2 embedder for a GPT-SoVITS sv checkpoint.
+
+    Returns embed(wav16k float32 mono) -> embedding ndarray. This
+    mirrors upstream sv.SV / the audition analysis: the model is
+    constructed with baseWidth=24, scale=4, expansion=4, loaded
+    from the checkpoint state dict, and fed Kaldi fbank features
+    via forward3 -- the old code passed the checkpoint path as the
+    model's `block` argument and the raw waveform as fbank input,
+    so it could never have worked."""
+    import torch
+    eres = _eres2net_dir(sv_ckpt)
+    if eres is None:
+        raise FileNotFoundError(
+            f"no GPT_SoVITS/eres2net beside sv checkpoint {sv_ckpt}")
+    if str(eres) not in sys.path:
+        sys.path.insert(0, str(eres))
+    from ERes2NetV2 import ERes2NetV2
+    import kaldi as Kaldi
+    model = ERes2NetV2(baseWidth=24, scale=4, expansion=4)
+    try:
+        state = torch.load(str(sv_ckpt), map_location="cpu",
+                           weights_only=True)
+    except TypeError:  # torch too old for weights_only
+        state = torch.load(str(sv_ckpt), map_location="cpu")
+    model.load_state_dict(state)
+    model.eval()
+
+    def embed(wav):
+        wav = np.ascontiguousarray(wav, dtype=np.float32)
+        with torch.no_grad():
+            feat = torch.stack([Kaldi.fbank(
+                torch.from_numpy(wav).unsqueeze(0), num_mel_bins=80,
+                sample_frequency=16000, dither=0)])
+            emb = model.forward3(feat)
+        if hasattr(emb, "detach"):
+            emb = emb.detach().cpu().numpy()
+        return np.asarray(emb, dtype=np.float64).squeeze()
+
+    return embed
+
+
+def _load_wav16k(path):
+    """Mono float32 waveform at 16 kHz (the embedder's rate), read
+    with scipy so standalone scoring needs no torchaudio/FFmpeg."""
+    sr, y = wavfile.read(path)
+    if not sr or sr <= 0 or len(y) == 0:
+        raise ValueError(f"clip {path} has no audio")
+    y = to_int16(y).astype(np.float32) / 32768.0
+    if sr != 16000:
+        from math import gcd
+
+        from scipy.signal import resample_poly
+        g = gcd(int(sr), 16000)
+        y = resample_poly(y, 16000 // g, int(sr) // g).astype(np.float32)
+    return y
 
 
 def speaker_cosine(path_a, path_b, sv_ckpt=None):
     """ERes2NetV2 speaker-embedding cosine; None if model unavailable.
-    Set sv_ckpt to GPT-SoVITS pretrained sv checkpoint path."""
-    global _EMBEDDER, _EMBEDDER_CKPT
+    Set sv_ckpt to the GPT-SoVITS pretrained sv checkpoint path
+    (…/GPT_SoVITS/pretrained_models/sv/*.ckpt inside a checkout);
+    works standalone from any cwd."""
+    global _EMBEDDER, _EMBEDDER_KEY
     if sv_ckpt is None:
         return None
     try:
-        import torch
-        import torchaudio
-    except ImportError:
-        return None
-    try:
-        if _EMBEDDER is None or _EMBEDDER_CKPT != str(sv_ckpt):
-            # cache is keyed by checkpoint: a second sv_ckpt must not
-            # silently reuse the first model
-            root = str(Path(sv_ckpt).parents[3])
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from GPT_SoVITS.sv import ERes2NetV2  # noqa: F401
-            _EMBEDDER = ERes2NetV2(sv_ckpt)
-            _EMBEDDER_CKPT = str(sv_ckpt)
-        emb = []
-        for p in (path_a, path_b):
-            wav, sr = torchaudio.load(str(p))
-            if wav.ndim > 1 and wav.shape[0] > 1:
-                wav = wav.mean(dim=0, keepdim=True)  # embedder is mono
-            if sr != 16000:
-                wav = torchaudio.functional.resample(wav, sr, 16000)
-            emb.append(_EMBEDDER(wav))
-        a, b = emb
-        return float(torch.nn.functional.cosine_similarity(a, b, dim=-1))
+        ckpt = Path(sv_ckpt).expanduser()
+        if not ckpt.is_file():
+            return None
+        st = ckpt.stat()
+        # cache is keyed by checkpoint identity: a second sv_ckpt
+        # (or the same path replaced in place) must not silently
+        # reuse the first model
+        key = (str(ckpt.resolve()), st.st_size, st.st_mtime_ns)
+        if _EMBEDDER is None or _EMBEDDER_KEY != key:
+            embedder = _load_embedder(ckpt)
+            _EMBEDDER, _EMBEDDER_KEY = embedder, key
+        a = _EMBEDDER(_load_wav16k(path_a))
+        b = _EMBEDDER(_load_wav16k(path_b))
+        denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+        if not denom or not np.isfinite(denom):
+            return None
+        return float(np.dot(a, b) / denom)
     except Exception:
         return None  # model/clip unavailable: metric unknown, not fatal
 

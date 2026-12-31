@@ -3,8 +3,15 @@
 ## Pipeline utilities (any OS)
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e .            # sori core (numpy + scipy); provides `sori`
-pip install -r requirements.txt   # + metrics extras (librosa etc.)
+pip install .               # sori core (numpy + scipy); provides `sori`
+# (from a source checkout, `pip install -e .` also works and keeps
+# characters/ in the checkout; a plain install puts characters/
+# under the directory you run sori from -- your workspace -- or
+# under $SORI_HOME when set. Character data never lives in
+# site-packages.)
+pip install '.[metrics]'    # + metrics extras (librosa etc.),
+                            # from the checkout directory
+pip install '.[import]'     # yt-dlp / faster-whisper / demucs
 # ffmpeg + ffprobe on PATH
 ```
 
